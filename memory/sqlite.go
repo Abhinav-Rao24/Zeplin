@@ -116,6 +116,18 @@ func (s *SQLiteStore) initSchema() error {
 		UNIQUE(student_id, chord_name, mistake_type, details)
 	);
 	CREATE INDEX IF NOT EXISTS idx_mistakes_student ON student_mistakes(student_id);
+
+	CREATE TABLE IF NOT EXISTS chord_progress (
+		student_id   TEXT NOT NULL,
+		chord_id     TEXT NOT NULL,
+		current_streak INTEGER DEFAULT 0,
+		best_streak  INTEGER DEFAULT 0,
+		total_strums INTEGER DEFAULT 0,
+		clean_strums INTEGER DEFAULT 0,
+		last_seen_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (student_id, chord_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_chord_progress_student ON chord_progress(student_id);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -269,6 +281,42 @@ func (s *SQLiteStore) GetCurriculumProgress(studentID string) (stepID, streak in
 		_ = json.Unmarshal([]byte(jsonStr), &completedSteps)
 	}
 	return stepID, streak, completedSteps, nil
+}
+
+// SaveChordProgress updates or inserts the student's progress and stats on a specific chord.
+func (s *SQLiteStore) SaveChordProgress(studentID, chordID string, currentStreak, bestStreak, totalStrums, cleanStrums int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	query := `
+	INSERT INTO chord_progress (student_id, chord_id, current_streak, best_streak, total_strums, clean_strums, last_seen_at)
+	VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+	ON CONFLICT(student_id, chord_id) DO UPDATE SET
+		current_streak = excluded.current_streak,
+		best_streak = MAX(chord_progress.best_streak, excluded.best_streak),
+		total_strums = chord_progress.total_strums + excluded.total_strums,
+		clean_strums = chord_progress.clean_strums + excluded.clean_strums,
+		last_seen_at = CURRENT_TIMESTAMP
+	`
+	_, err := s.db.Exec(query, studentID, chordID, currentStreak, bestStreak, totalStrums, cleanStrums)
+	return err
+}
+
+// GetChordProgress retrieves the saved streak and stats for a given student and chord.
+func (s *SQLiteStore) GetChordProgress(studentID, chordID string) (currentStreak, bestStreak, totalStrums, cleanStrums int, err error) {
+	query := `
+	SELECT current_streak, best_streak, total_strums, clean_strums
+	FROM chord_progress
+	WHERE student_id = ? AND chord_id = ?
+	`
+	err = s.db.QueryRow(query, studentID, chordID).Scan(&currentStreak, &bestStreak, &totalStrums, &cleanStrums)
+	if err == sql.ErrNoRows {
+		return 0, 0, 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, 0, 0, err
+	}
+	return currentStreak, bestStreak, totalStrums, cleanStrums, nil
 }
 
 // RecordMistake upserts a mistake occurrence for a student, incrementing its count.

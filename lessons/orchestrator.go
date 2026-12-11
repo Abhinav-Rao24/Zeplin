@@ -19,6 +19,8 @@ import (
 type Store interface {
 	SaveCurriculumProgress(studentID string, stepID, streak int, completedSteps []int) error
 	GetCurriculumProgress(studentID string) (stepID, streak int, completedSteps []int, err error)
+	SaveChordProgress(studentID, chordID string, currentStreak, bestStreak, totalStrums, cleanStrums int) error
+	GetChordProgress(studentID, chordID string) (currentStreak, bestStreak, totalStrums, cleanStrums int, err error)
 	RecordMistake(studentID, chordName, mistakeType, details string) error
 	SaveSession(rec memory.SessionRecord) error
 }
@@ -144,22 +146,101 @@ func (o *Orchestrator) StartSession(sessionID string) {
 	sess.lastGreetingAt = time.Now()
 	o.mu.Unlock()
 
-	target := sess.ActiveTarget()
-	targetDef := ChordByName(target)
-	display := target
-	if targetDef != nil {
-		display = targetDef.DisplayName
-	}
 
 	var greeting string
 	if sess.CurriculumIdx > 0 {
-		greeting = fmt.Sprintf("Welcome back. We are practicing %s. Give me a strum when you're ready.", display)
+		greeting = fmt.Sprintf("Welcome back! Take a look at the fretboard and give it a strum whenever you're ready.")
 	} else {
-		greeting = fmt.Sprintf("Hey there! Welcome to Zeplin. I'm your guitar co-pilot. Let's start with %s. Strum when you're ready.", display)
+		greeting = "Hey! I'm Zeplin, your guitar co-pilot. Check out the chord diagram on screen and strum when you feel ready."
 	}
 
 	o.speak(greeting)
 	o.publishState(sess, dsp.ChordEvent{}, greeting)
+}
+
+// snapshotChordProgress saves the current chord's active streak and total/clean strum counts to SQLite.
+func (o *Orchestrator) snapshotChordProgress(sess *LessonSession) {
+	if o.store == nil || sess == nil {
+		return
+	}
+	sess.mu.Lock()
+	chordID := sess.CurrentStep.TargetChord
+	streak := sess.SuccessStreak
+	total := sess.TotalStrums
+	clean := sess.TotalCorrect
+	sess.mu.Unlock()
+
+	if chordID == "" {
+		return
+	}
+	if err := o.store.SaveChordProgress(sess.SessionID, chordID, streak, streak, total, clean); err != nil {
+		log.Printf("[Orchestrator] Warning: failed to snapshot chord progress for %s/%s: %v", sess.SessionID, chordID, err)
+	}
+}
+
+// restoreChordProgress loads saved progress for the current chord from SQLite and updates the session streak.
+func (o *Orchestrator) restoreChordProgress(sess *LessonSession) {
+	if o.store == nil || sess == nil {
+		return
+	}
+	sess.mu.Lock()
+	chordID := sess.CurrentStep.TargetChord
+	sess.mu.Unlock()
+
+	if chordID == "" {
+		return
+	}
+	curStreak, bestStreak, _, _, err := o.store.GetChordProgress(sess.SessionID, chordID)
+	if err == nil {
+		sess.mu.Lock()
+		sess.SuccessStreak = curStreak
+		sess.mu.Unlock()
+		log.Printf("[Orchestrator] Restored chord progress for %s/%s: current_streak=%d, best_streak=%d",
+			sess.SessionID, chordID, curStreak, bestStreak)
+	}
+}
+
+// AdvanceChord advances to the next curriculum step, saving the old chord progress and restoring the new one.
+func (o *Orchestrator) AdvanceChord(sessionID string) {
+	sess := o.GetOrCreateSession(sessionID)
+
+	// 1. Snapshot current chord progress to SQLite
+	o.snapshotChordProgress(sess)
+
+	// 2. Move curriculum forward
+	advanced := sess.AdvanceStep()
+	if !advanced {
+		msg := "You've already completed all beginner chords — amazing work!"
+		o.speak(msg)
+		o.publishState(sess, dsp.ChordEvent{}, msg)
+		return
+	}
+
+	// 3. Restore any prior progress on the new chord
+	o.restoreChordProgress(sess)
+
+	// 4. Persist new curriculum position
+	if o.store != nil {
+		sess.mu.Lock()
+		currIdx := sess.CurriculumIdx
+		streak := sess.SuccessStreak
+		sess.mu.Unlock()
+		_ = o.store.SaveCurriculumProgress(sess.SessionID, currIdx+1, streak, nil)
+	}
+
+	// 5. Speak + publish state update
+	sess.mu.Lock()
+	target := sess.CurrentStep.TargetChord
+	sess.mu.Unlock()
+
+	nextDef := ChordByName(target)
+	displayName := target
+	if nextDef != nil {
+		displayName = nextDef.DisplayName
+	}
+	msg := fmt.Sprintf("Moving on to %s. Check the diagram and strum when ready.", displayName)
+	o.speak(msg)
+	o.publishState(sess, dsp.ChordEvent{}, msg)
 }
 
 // SetTargetChordQuiet updates target chord without triggering speech.
@@ -169,13 +250,19 @@ func (o *Orchestrator) SetTargetChordQuiet(sessionID, chordName string) {
 	if def == nil {
 		return
 	}
+	// Snapshot before switching
+	o.snapshotChordProgress(sess)
+
 	sess.mu.Lock()
 	sess.CurrentStep.TargetChord = chordName
 	sess.SuccessStreak = 0
 	sess.mu.Unlock()
+
+	// Restore progress for newly selected chord
+	o.restoreChordProgress(sess)
 }
 
-// SetTargetChord switches the active target chord and provides spoken instruction.
+// SetTargetChord switches the active target chord, snapshots previous progress, restores new progress, and provides spoken instruction.
 func (o *Orchestrator) SetTargetChord(sessionID, chordName string) {
 	sess := o.GetOrCreateSession(sessionID)
 	def := ChordByName(chordName)
@@ -187,9 +274,19 @@ func (o *Orchestrator) SetTargetChord(sessionID, chordName string) {
 		sess.mu.Unlock()
 		return
 	}
+	sess.mu.Unlock()
+
+	// 1. Snapshot current chord progress before voluntary switch
+	o.snapshotChordProgress(sess)
+
+	// 2. Switch target chord
+	sess.mu.Lock()
 	sess.CurrentStep.TargetChord = chordName
 	sess.SuccessStreak = 0
 	sess.mu.Unlock()
+
+	// 3. Restore saved progress for newly targeted chord
+	o.restoreChordProgress(sess)
 
 	msg := fmt.Sprintf("Switching to %s. Strum all strings cleanly.", def.DisplayName)
 	o.speak(msg)
@@ -423,6 +520,9 @@ func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, trans
 		o.publishState(sess, dsp.ChordEvent{}, fmt.Sprintf("Switched target to %s.", display))
 		lines = append(lines, fmt.Sprintf("[Action]: Target chord successfully changed to %s on student request.", display))
 		lines = append(lines, fmt.Sprintf("[Tutor Instruction]: Confirm the chord switch to %s cheerfully and briefly guide their finger placements.", display))
+	} else if isAdvanceIntent(transcript) {
+		o.AdvanceChord(sessionID)
+		return
 	} else if isStrumPerformanceInquiry(transcript) {
 		step := sess.CurrentStep
 		lines = append(lines, fmt.Sprintf("[Lesson]: Exercise: %s (Target: %s, streak %d/%d)",
@@ -479,7 +579,7 @@ func (o *Orchestrator) HandleTuningCalibration(sessionID string, evt dsp.TuningC
 		}
 		o.speak(fmt.Sprintf("Your guitar is about %.0f cents %s. Tune it before we start.", math.Abs(offsetCents), direction))
 	} else {
-		o.speak("Tuning looks good. Let's begin with E minor.")
+		o.speak("Tuning looks good. Let's begin!")
 	}
 }
 
@@ -663,4 +763,29 @@ func extractRequestedChord(text string) string {
 		}
 	}
 	return ""
+}
+
+// isAdvanceIntent detects explicit student requests to advance to the next chord or skip forward.
+func isAdvanceIntent(text string) bool {
+	q := strings.ToLower(text)
+	triggers := []string{
+		"next chord",
+		"next one",
+		"move on",
+		"let's move on",
+		"lets move on",
+		"skip this",
+		"skip chord",
+		"i'm done",
+		"im done",
+		"go to the next",
+		"what's next",
+		"what is next",
+	}
+	for _, t := range triggers {
+		if strings.Contains(q, t) {
+			return true
+		}
+	}
+	return false
 }

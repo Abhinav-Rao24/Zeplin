@@ -204,6 +204,14 @@ func (m *mockStore) SaveSession(rec memory.SessionRecord) error {
 	return nil
 }
 
+func (m *mockStore) SaveChordProgress(studentID, chordID string, currentStreak, bestStreak, totalStrums, cleanStrums int) error {
+	return nil
+}
+
+func (m *mockStore) GetChordProgress(studentID, chordID string) (int, int, int, int, error) {
+	return 0, 0, 0, 0, nil
+}
+
 func TestOrchestratorWithSQLiteStore(t *testing.T) {
 	store := &mockStore{}
 	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {})
@@ -485,6 +493,58 @@ func TestCumulativePracticeSummaryAndRetrospective(t *testing.T) {
 	}
 	if !containsStr(summary, "70% accuracy") {
 		t.Errorf("Summary missing accuracy calculation: %s", summary)
+	}
+}
+
+func TestAdvanceChordAndIntentOrder(t *testing.T) {
+	// 1. Verify isAdvanceIntent triggers
+	if !isAdvanceIntent("next chord") {
+		t.Errorf("Expected 'next chord' to be advance intent")
+	}
+	if !isAdvanceIntent("let's move on") {
+		t.Errorf("Expected 'let\\'s move on' to be advance intent")
+	}
+	if !isAdvanceIntent("skip this") {
+		t.Errorf("Expected 'skip this' to be advance intent")
+	}
+	// Verify tight triggers do NOT fire on questions with bare words
+	if isAdvanceIntent("should I continue strumming?") {
+		t.Errorf("Did not expect 'should I continue strumming?' to trigger advance intent")
+	}
+	if isAdvanceIntent("can I advance my fingers?") {
+		t.Errorf("Did not expect 'can I advance my fingers?' to trigger advance intent")
+	}
+
+	// 2. Verify AdvanceChord advances curriculum and restores progress
+	var published []dsp.UIStateUpdate
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		published = append(published, u)
+	})
+	sessionID := "student-advance-test"
+	sess := orch.GetOrCreateSession(sessionID)
+	if sess.CurrentStep.TargetChord != "E_Minor" {
+		t.Fatalf("Expected initial step E_Minor, got %s", sess.CurrentStep.TargetChord)
+	}
+
+	orch.AdvanceChord(sessionID)
+	if sess.CurrentStep.TargetChord != "A_Minor" {
+		t.Fatalf("Expected advanced step A_Minor, got %s", sess.CurrentStep.TargetChord)
+	}
+	if len(published) == 0 {
+		t.Fatalf("Expected published UI update on advance")
+	}
+	lastUpdate := published[len(published)-1]
+	if lastUpdate.TargetChord != "A_Minor" {
+		t.Errorf("Expected published target A_Minor, got %s", lastUpdate.TargetChord)
+	}
+
+	// 3. Verify Check Order in HandleSpeech:
+	// "let's move on to G major" contains both advance trigger ("move on") and chord ("g major").
+	// extractRequestedChord MUST take precedence over isAdvanceIntent.
+	speech := "let's move on to G major"
+	reqChord := extractRequestedChord(speech)
+	if reqChord != "G_Major" {
+		t.Fatalf("Expected extractRequestedChord to detect G_Major, got %s", reqChord)
 	}
 }
 

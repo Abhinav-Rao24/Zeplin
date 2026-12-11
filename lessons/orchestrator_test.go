@@ -723,4 +723,65 @@ func TestStrumRegularityRegularAndIrregular(t *testing.T) {
 	}
 }
 
+func TestAnchorFingerCuesAndCurriculumPairs(t *testing.T) {
+	// 1. Verify DeriveAnchorFrets derives directly from OpenStringFingering for every curriculum transition pair
+	for _, step := range V1Curriculum {
+		if step.Exercise != ExerciseTransition {
+			continue
+		}
+		anchors := DeriveAnchorFrets(step.TargetChord, step.SecondChord)
+		if step.TargetChord == "E_Minor" && step.SecondChord == "A_Minor" {
+			if len(anchors) != 1 || anchors[0].StringIndex != 2 || anchors[0].Fret != 2 {
+				t.Errorf("Expected Em->Am anchor at D string (index 2) fret 2, got %+v", anchors)
+			}
+			cue := FormatAnchorCue(step.TargetChord, step.SecondChord)
+			if !containsStr(cue, "D string, fret 2") {
+				t.Errorf("Expected anchor cue mentioning D string, fret 2, got %q", cue)
+			}
+		}
+		if step.TargetChord == "G_Major" && step.SecondChord == "C_Major" {
+			if len(anchors) != 0 {
+				t.Errorf("Expected no shared fretted anchors for G_Major->C_Major, got %+v", anchors)
+			}
+		}
+	}
+
+	// 2. Verify UIStateUpdate includes AnchorFingers and one-line cue is spoken once when transition step appears
+	var updates []dsp.UIStateUpdate
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		updates = append(updates, u)
+	})
+	sessionID := "student-anchor-test"
+	sess := orch.GetOrCreateSession(sessionID)
+
+	// Start on Step 2 (A_Minor, index 1, RepsToAdvance = 3)
+	sess.setStep(1)
+	for _, ts := range []int64{1000, 1500, 2000} {
+		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			DetectedChord: "A_Minor",
+			Confidence:    0.95,
+			BassNote:      "A2",
+			TimestampMs:   ts,
+		})
+	}
+
+	// Should now have advanced to Step 3 (Em -> Am transition)
+	if sess.CurrentStep.Exercise != ExerciseTransition {
+		t.Fatalf("Expected transition step after completing A_Minor, got %s", sess.CurrentStep.Exercise)
+	}
+	if !sess.AnchorCueSpoken {
+		t.Errorf("Expected AnchorCueSpoken to be true on entering transition step")
+	}
+	if len(updates) == 0 {
+		t.Fatalf("Expected UI updates")
+	}
+	last := updates[len(updates)-1]
+	if !containsStr(last.FeedbackText, "D string, fret 2") {
+		t.Errorf("Expected first transition announcement to include anchor cue, got %q", last.FeedbackText)
+	}
+	if len(last.AnchorFingers) != 1 || last.AnchorFingers[0].StringIndex != 2 || last.AnchorFingers[0].Fret != 2 {
+		t.Errorf("Expected UIStateUpdate.AnchorFingers to contain D string fret 2, got %+v", last.AnchorFingers)
+	}
+}
+
 

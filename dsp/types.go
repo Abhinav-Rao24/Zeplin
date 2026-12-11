@@ -66,6 +66,12 @@ type TransitionStats struct {
 	Attempts  int     `json:"attempts"`
 }
 
+// AnchorFinger identifies a fretted position that stays planted across a chord transition.
+type AnchorFinger struct {
+	StringIndex int `json:"string_index"`
+	Fret        int `json:"fret"`
+}
+
 // UIStateUpdate is sent Go→Browser via DataChannel to drive the fretboard UI.
 type UIStateUpdate struct {
 	Event         string `json:"event"` // "lesson_state_update"
@@ -74,6 +80,7 @@ type UIStateUpdate struct {
 	FeedbackText  string `json:"feedback_text"`
 	// StringStatus is a 6-element slice: "ok" | "muted" | "silent"
 	// Index 0 = low E string, Index 5 = high e string.
-	StringStatus []string         `json:"string_status"`
-	Transition   *TransitionStats `json:"transition,omitempty"`
+	StringStatus  []string         `json:"string_status"`
+	Transition    *TransitionStats `json:"transition,omitempty"`
+	AnchorFingers []AnchorFinger   `json:"anchor_fingers,omitempty"`
 }

@@ -3,6 +3,11 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import * as LiveKit from 'livekit-client';
 
+export interface AnchorFinger {
+  string_index: number;
+  fret: number;
+}
+
 export interface GuitarAudioState {
   connected: boolean;
   agentState: 'disconnected' | 'listening' | 'thinking' | 'speaking';
@@ -14,6 +19,7 @@ export interface GuitarAudioState {
   feedbackText: string;
   userSpeech?: string;
   stringStatus: string[];
+  anchorFingers: AnchorFinger[];
 }
 
 export function useGuitarAudio() {
@@ -28,6 +34,7 @@ export function useGuitarAudio() {
     feedbackText: 'Welcome to Zeplin. Strum your guitar or talk to me!',
     userSpeech: '',
     stringStatus: ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'],
+    anchorFingers: [],
   });
 
   const roomRef = useRef<LiveKit.Room | null>(null);
@@ -198,6 +205,7 @@ export function useGuitarAudio() {
                 streak: msg.current_streak ?? prev.streak,
                 feedbackText: fb || prev.feedbackText,
                 stringStatus: msg.string_status || prev.stringStatus,
+                anchorFingers: msg.anchor_fingers || [],
                 agentState: fb ? 'speaking' : 'listening',
               }));
 

@@ -232,15 +232,25 @@ func (o *Orchestrator) AdvanceChord(sessionID string) {
 
 	// 5. Speak + publish state update
 	sess.mu.Lock()
-	target := sess.CurrentStep.TargetChord
+	nextStep := sess.CurrentStep
+	target := nextStep.TargetChord
+	shouldSpeakAnchor := nextStep.Exercise == ExerciseTransition && !sess.AnchorCueSpoken
+	if shouldSpeakAnchor {
+		sess.AnchorCueSpoken = true
+	}
 	sess.mu.Unlock()
 
 	nextDef := ChordByName(target)
-	displayName := target
+	targetDisplay := target
 	if nextDef != nil {
-		displayName = nextDef.DisplayName
+		targetDisplay = nextDef.DisplayName
 	}
-	msg := fmt.Sprintf("Moving on to %s. Check the diagram and strum when ready.", displayName)
+	msg := fmt.Sprintf("Moving on to %s. Check the diagram and strum when ready.", targetDisplay)
+	if shouldSpeakAnchor {
+		if cue := FormatAnchorCue(nextStep.TargetChord, nextStep.SecondChord); cue != "" {
+			msg = fmt.Sprintf("Moving on to %s to %s. %s", targetDisplay, displayName(nextStep.SecondChord), cue)
+		}
+	}
 	o.speak(msg)
 	o.publishState(sess, dsp.ChordEvent{}, msg)
 }
@@ -548,8 +558,21 @@ func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEven
 		nextDef := ChordByName(sess.CurrentStep.TargetChord)
 		if nextDef != nil {
 			msg := fmt.Sprintf("Excellent! Now let's learn %s.", nextDef.DisplayName)
+			sess.mu.Lock()
+			nextStep := sess.CurrentStep
+			shouldSpeakAnchor := nextStep.Exercise == ExerciseTransition && !sess.AnchorCueSpoken
+			if shouldSpeakAnchor {
+				sess.AnchorCueSpoken = true
+			}
+			sess.mu.Unlock()
+			if shouldSpeakAnchor {
+				if cue := FormatAnchorCue(nextStep.TargetChord, nextStep.SecondChord); cue != "" {
+					msg = fmt.Sprintf("Excellent! Now let's switch between %s and %s. %s",
+						nextDef.DisplayName, displayName(nextStep.SecondChord), cue)
+				}
+			}
 			o.speak(msg)
-			o.publishState(sess, evt, fmt.Sprintf("Next: %s", nextDef.DisplayName))
+			o.publishState(sess, evt, msg)
 		}
 	} else {
 		o.speak("You've completed all the beginner chords. Excellent work!")
@@ -708,7 +731,12 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 	activeTarget := sess.ActiveTarget()
 	sess.mu.Lock()
 	tr := sess.LastTransition
+	step := sess.CurrentStep
 	sess.mu.Unlock()
+	var anchors []dsp.AnchorFinger
+	if step.Exercise == ExerciseTransition {
+		anchors = DeriveAnchorFrets(step.TargetChord, step.SecondChord)
+	}
 	update := dsp.UIStateUpdate{
 		Event:         "lesson_state_update",
 		TargetChord:   activeTarget,
@@ -716,6 +744,7 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 		FeedbackText:  feedback,
 		StringStatus:  make([]string, 6),
 		Transition:    tr,
+		AnchorFingers: anchors,
 	}
 	targetDef := ChordByName(activeTarget)
 	for i := 0; i < 6; i++ {

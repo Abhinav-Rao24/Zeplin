@@ -93,6 +93,7 @@ type LessonSession struct {
 	LastStrumMeanMs     float64
 	LastStrumCV         float64
 	StrumRhythmCoached  bool
+	AnchorCueSpoken     bool
 
 	// Mistake frequency map for personalized coaching
 	MistakeLog map[MistakeType]int
@@ -136,6 +137,7 @@ func (s *LessonSession) setStep(idx int) {
 	s.LastCleanChord = ""
 	s.LastCleanTimestampMs = 0
 	s.LastTransition = nil
+	s.AnchorCueSpoken = false
 	s.ResetStrumHold()
 }
 

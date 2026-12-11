@@ -1,5 +1,12 @@
 package lessons
 
+import (
+	"fmt"
+	"strings"
+
+	"github.com/Abhinav-Rao24/Zeplin/dsp"
+)
+
 // ChordDef describes the musical properties of a chord for matching and
 // pedagogical feedback. PitchClasses uses standard MIDI semitone numbering:
 // C=0, C#=1, D=2, D#=3, E=4, F=5, F#=6, G=7, G#=8, A=9, A#=10, B=11.
@@ -98,4 +105,47 @@ func ChordByName(name string) *ChordDef {
 		}
 	}
 	return nil
+}
+
+// DeriveAnchorFrets computes which fretted string positions stay planted when
+// transitioning between two chords, derived directly from OpenStringFingering.
+func DeriveAnchorFrets(fromChord, toChord string) []dsp.AnchorFinger {
+	fromDef := ChordByName(fromChord)
+	toDef := ChordByName(toChord)
+	if fromDef == nil || toDef == nil {
+		return nil
+	}
+	var anchors []dsp.AnchorFinger
+	n := len(fromDef.OpenStringFingering)
+	if len(toDef.OpenStringFingering) < n {
+		n = len(toDef.OpenStringFingering)
+	}
+	for i := 0; i < n; i++ {
+		f1 := fromDef.OpenStringFingering[i]
+		f2 := toDef.OpenStringFingering[i]
+		if f1 > 0 && f1 == f2 {
+			anchors = append(anchors, dsp.AnchorFinger{
+				StringIndex: i,
+				Fret:        f1,
+			})
+		}
+	}
+	return anchors
+}
+
+// FormatAnchorCue builds a concise spoken anchor-finger cue from derived anchor positions.
+func FormatAnchorCue(fromChord, toChord string) string {
+	anchors := DeriveAnchorFrets(fromChord, toChord)
+	if len(anchors) == 0 {
+		return ""
+	}
+	if len(anchors) == 1 {
+		a := anchors[0]
+		return fmt.Sprintf("Keep your finger planted on the %s string, fret %d.", stringIndexToName(a.StringIndex), a.Fret)
+	}
+	parts := make([]string, 0, len(anchors))
+	for _, a := range anchors {
+		parts = append(parts, fmt.Sprintf("%s fret %d", stringIndexToName(a.StringIndex), a.Fret))
+	}
+	return fmt.Sprintf("Keep your anchor fingers planted on %s.", strings.Join(parts, " and "))
 }

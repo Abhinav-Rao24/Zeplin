@@ -1,43 +1,116 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
-import { Mic, MicOff } from 'lucide-react';
-import { CHORD_LIBRARY, ChordData } from '@/lib/chords';
+import React, { useEffect, useState, useCallback } from 'react';
+import { MicOff, ChevronDown } from 'lucide-react';
+import { ChordData, CHORD_LIBRARY, LESSON_SEQUENCE } from '@/lib/chords';
 import { HorizontalFretboard } from '@/components/HorizontalFretboard';
-import { AcousticRings } from '@/components/AcousticRings';
 import { useGuitarAudio } from '@/lib/useGuitarAudio';
 
-export default function AmbientHUDPage() {
-  const { state, isMicMuted, toggleMic, changeTargetChord, startSession, endSession } = useGuitarAudio();
+const GUITAR_TIPS = [
+  'Keep your thumb relaxed behind the neck — never grip like a baseball bat.',
+  'Press just behind the fret wire, not on top of it, for a clean note.',
+  'Arch your fretting fingers so their tips press the strings, not the pads.',
+  'Strum from the wrist, not the whole arm — small, controlled motion.',
+  'Practice chord transitions slowly; speed comes with muscle memory.',
+  'Tune every single time you pick up the guitar — even a few cents matters.',
+  'Muted strings usually mean a finger is accidentally resting on them.',
+  'Relax your fretting hand between chords to avoid tension and fatigue.',
+  'Listen for each string ringing cleanly when you pluck them individually.',
+  'Calluses build over weeks — the fingertip soreness is temporary.',
+];
 
-  // Active target chord: defaults to state.targetChord or 'E_Minor'
-  const currentChordId = state.targetChord || 'E_Minor';
-  const chordData: ChordData | null =
-    CHORD_LIBRARY[currentChordId] || CHORD_LIBRARY['E_Minor'] || null;
+// Clean black mic SVG matching the reference image
+function BlackMicIcon({ size = 24 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="#0f172a"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <rect x="9" y="2" width="6" height="12" rx="3" />
+      <path d="M5 10a7 7 0 0 0 14 0" />
+      <line x1="12" y1="19" x2="12" y2="22" />
+      <line x1="9" y1="22" x2="15" y2="22" />
+    </svg>
+  );
+}
 
+// Waveform animation while Zeplin is speaking
+function SpeakingWave() {
+  return (
+    <div className="flex items-center gap-1 h-7">
+      {[14, 24, 18, 28, 20, 24, 14].map((h, i) => (
+        <span
+          key={i}
+          className="wave-bar rounded-full"
+          style={{ width: 3, height: h, background: '#38bdf8', minHeight: 4 }}
+        />
+      ))}
+    </div>
+  );
+}
+
+// Subtle animated dots while listening
+function ListeningDots() {
+  return (
+    <div className="flex items-center gap-1.5 opacity-60">
+      {Array.from({ length: 11 }).map((_, i) => (
+        <span
+          key={i}
+          className="w-1 h-1 rounded-full bg-slate-500 ldot inline-block"
+        />
+      ))}
+    </div>
+  );
+}
+
+export default function ZeplinLessonPage() {
+  const { state, isMicMuted, toggleMic, startSession, endSession } = useGuitarAudio();
   const [hasStarted, setHasStarted] = useState(false);
+  const [tipIndex, setTipIndex] = useState(0);
+  const [tipVisible, setTipVisible] = useState(true);
 
-  // Available beginner chords for one-click switching
-  const quickChords = [
-    { id: 'E_Minor', label: 'Em' },
-    { id: 'A_Minor', label: 'Am' },
-    { id: 'C_Major', label: 'C' },
-    { id: 'G_Major', label: 'G' },
-    { id: 'D_Major', label: 'D' },
-    { id: 'E_Major', label: 'E' },
-    { id: 'A_Major', label: 'A' },
-  ];
+  const currentChordId = state.targetChord || 'E_Minor';
+  const chordData: ChordData | null = CHORD_LIBRARY[currentChordId] || null;
 
-  // Auto-connect audio session on user's first click or keypress
-  const handleUserGesture = () => {
+  const lessonIndex = LESSON_SEQUENCE.indexOf(currentChordId);
+  const lessonNum = lessonIndex >= 0 ? lessonIndex + 1 : 1;
+  const totalLessons = LESSON_SEQUENCE.length;
+
+  const targetName = chordData ? chordData.name : 'A string';
+  const instruction = chordData?.fingerPlacements[0]
+    ? `Place your ${chordData.fingerPlacements[0].fingerName.toLowerCase()} on the ${chordData.fingerPlacements[0].stringName}`
+    : 'Place your index finger on the second fret';
+
+  const isSpeaking = state.agentState === 'speaking';
+  const isListening = state.agentState === 'listening' && !isMicMuted;
+
+  // Auto-rotating tips slideshow
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setTipVisible(false);
+      setTimeout(() => {
+        setTipIndex((prev) => (prev + 1) % GUITAR_TIPS.length);
+        setTipVisible(true);
+      }, 400);
+    }, 6500);
+    return () => clearInterval(interval);
+  }, []);
+
+  // Connect on first user gesture
+  const handleUserGesture = useCallback(() => {
     if (!state.connected && !hasStarted) {
       setHasStarted(true);
       startSession();
     }
-  };
+  }, [state.connected, hasStarted, startSession]);
 
   useEffect(() => {
-    // Attempt auto-start if permissions allow, or bind to first window click
     const handleFirstClick = () => {
       if (!state.connected && !hasStarted) {
         setHasStarted(true);
@@ -45,30 +118,49 @@ export default function AmbientHUDPage() {
       }
     };
     window.addEventListener('click', handleFirstClick, { once: true });
-    return () => {
-      window.removeEventListener('click', handleFirstClick);
-    };
+    return () => window.removeEventListener('click', handleFirstClick);
   }, [state.connected, hasStarted, startSession]);
 
-  // Format chord display title: e.g. "A Minor (Am)"
-  const chordTitle = chordData
-    ? `${chordData.name.replace(/_/g, ' ')} (${chordData.letter})`
-    : 'A Minor (Am)';
-
   return (
-    <main
+    <div
       onClick={handleUserGesture}
-      className="min-h-screen w-full bg-[#111317] text-white flex flex-col justify-between p-6 sm:p-10 select-none overflow-hidden font-sans"
+      className="min-h-screen w-full bg-[#03060a] text-white flex flex-col justify-between selection:bg-[#38bdf8]/30 overflow-x-hidden font-sans relative"
+      style={{
+        backgroundImage:
+          'radial-gradient(circle at 50% 25%, rgba(14, 165, 233, 0.07) 0%, transparent 60%), radial-gradient(circle at 50% 75%, rgba(14, 165, 233, 0.05) 0%, transparent 55%)',
+      }}
     >
-      {/* ── 1. MINIMAL TOP STATUS BAR ───────────────────────────────── */}
-      <header className="flex items-start justify-between w-full max-w-[1200px] mx-auto pt-2">
-        {/* Left: Branding & Connection Status & Dedicated Mic Toggle */}
-        <div className="flex items-center gap-3 sm:gap-4 flex-wrap">
-          <span className="text-xs sm:text-sm font-semibold tracking-widest text-[#8E949E] uppercase">
-            ZEPLIN // GUITAR CO-PILOT
-          </span>
+      {/* ── 1. TOP NAVIGATION BAR ─────────────────────────────────────── */}
+      <header className="w-full flex items-center justify-between px-8 py-5 border-b border-[#0d1e2b]/60">
+        {/* Left: Zeplin Logo (two cyan slanted pill shapes + zeplin text) */}
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-1.5">
+            <span className="w-2.5 h-6 rounded-full bg-[#38bdf8] -rotate-[22deg] transform shadow-[0_0_8px_rgba(56,189,248,0.6)]" />
+            <span className="w-2.5 h-6 rounded-full bg-[#38bdf8] -rotate-[22deg] transform shadow-[0_0_8px_rgba(56,189,248,0.6)]" />
+          </div>
+          <span className="text-white font-bold text-xl tracking-tight">zeplin</span>
+        </div>
 
-          {/* Connection status pill */}
+        {/* Center: Lesson Pill + Dropdown Title */}
+        <div className="flex items-center gap-3.5">
+          <div className="px-3.5 py-1 rounded-full text-xs font-bold tracking-wider bg-[#0a2735] text-[#38bdf8] border border-[#143e52]">
+            LESSON {String(lessonNum).padStart(2, '0')}
+          </div>
+          <button
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center gap-1.5 text-sm font-semibold text-white hover:text-[#7dd3fc] transition-colors"
+          >
+            <span>{chordData ? `Play the ${chordData.name}` : 'Your first notes'}</span>
+            <ChevronDown size={15} className="text-slate-400" />
+          </button>
+        </div>
+
+        {/* Right: Day Streak Badge + MK White Avatar */}
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#0a151e] border border-[#142d3d] text-xs font-medium">
+            <span className="text-white font-bold">{state.streak || 12}</span>
+            <span className="text-slate-400">day streak</span>
+          </div>
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -78,133 +170,147 @@ export default function AmbientHUDPage() {
                 startSession();
               }
             }}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#1A1D24] border border-[#2D3139] text-xs font-medium cursor-pointer transition-colors hover:border-[#3E434D]"
             title={state.connected ? 'Click to disconnect' : 'Click to connect'}
+            className="w-9 h-9 rounded-full bg-white text-black font-bold text-xs flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform"
           >
-            <span
-              className={`w-2 h-2 rounded-full transition-colors ${
-                state.connected
-                  ? 'bg-[#4ADE80] shadow-[0_0_8px_rgba(74,222,128,0.5)]'
-                  : 'bg-[#F59E0B]'
-              }`}
-            />
-            <span className={state.connected ? 'text-[#8E949E]' : 'text-[#F59E0B]'}>
-              {state.connected ? 'Connected' : 'Connecting...'}
-            </span>
+            MK
           </button>
-
-          {/* Dedicated Microphone Toggle & Status Button */}
-          {state.connected && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                toggleMic();
-              }}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
-                isMicMuted
-                  ? 'bg-[#2E1A1A] border-[#EF4444]/40 text-[#EF4444] hover:bg-[#3D1E1E]'
-                  : 'bg-[#15271E] border-[#22C55E]/40 text-[#4ADE80] hover:bg-[#1C362A]'
-              }`}
-              title={isMicMuted ? 'Microphone is muted. Click to unmute' : 'Microphone is live. Click to mute'}
-            >
-              {isMicMuted ? (
-                <>
-                  <MicOff size={13} className="text-[#EF4444]" />
-                  <span>MIC MUTED</span>
-                </>
-              ) : (
-                <>
-                  <Mic size={13} className="text-[#4ADE80] animate-pulse" />
-                  <span>MIC ON</span>
-                </>
-              )}
-            </button>
-          )}
-        </div>
-
-        {/* Right: Low-contrast Monospace Telemetry */}
-        <div className="text-right font-mono text-[11px] sm:text-xs text-[#6B7280] leading-snug tracking-tight">
-          <p className="text-[10px] text-[#4B5563] uppercase">WebRTC telemetry</p>
-          <p>RTT: 42ms</p>
-          <p>TTFT: 110ms</p>
         </div>
       </header>
 
-      {/* ── 2. CENTRAL DYNAMIC CHORD TARGET & FRETBOARD GRID ────────── */}
-      <section className="flex flex-col items-center justify-center my-auto w-full max-w-[1100px] mx-auto text-center">
-        {/* Central Chord Title & Sub-labels */}
-        <div className="mb-4 sm:mb-6">
-          {chordData ? (
-            <>
-              <h1 className="text-3xl sm:text-4xl md:text-5xl font-bold tracking-tight text-[#F1F3F5]">
-                {chordTitle}
-              </h1>
-              <p className="text-xs sm:text-sm tracking-[0.2em] font-semibold text-[#8E949E] uppercase mt-2">
-                FINGER POSITIONING
-              </p>
-              <p className="text-xs sm:text-sm font-medium text-[#4ADE80] mt-0.5">
-                Target Chord
-              </p>
-            </>
-          ) : (
-            <p className="text-lg sm:text-xl text-[#6B7280] font-normal italic">
-              Say a chord to begin (e.g. &ldquo;Show me G major&rdquo;)
-            </p>
-          )}
-
-          {/* Quick Chord Selector Pills */}
-          <div className="flex items-center justify-center gap-2 mt-4 flex-wrap">
-            {quickChords.map((qc) => {
-              const isActive = currentChordId === qc.id;
-              return (
-                <button
-                  key={qc.id}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    changeTargetChord(qc.id);
-                  }}
-                  className={`px-3 py-1 rounded-full text-xs font-semibold tracking-wide transition-all ${
-                    isActive
-                      ? 'bg-[#3B82F6] text-white shadow-[0_0_10px_rgba(59,130,246,0.4)] border border-[#60A5FA]'
-                      : 'bg-[#1E222B] text-[#9CA3AF] hover:bg-[#282D37] hover:text-[#E5E7EB] border border-[#2D3139]'
-                  }`}
-                >
-                  {qc.label}
-                </button>
-              );
-            })}
-          </div>
+      {/* ── 2. MAIN EXERCISE CONTENT ──────────────────────────────────── */}
+      <main className="flex-1 flex flex-col items-center justify-center px-4 py-8 max-w-7xl mx-auto w-full">
+        {/* Exercise Header */}
+        <div className="text-center mb-7">
+          <p className="text-xs font-bold tracking-[0.25em] text-[#38bdf8] uppercase mb-2">
+            TODAY&apos;S EXERCISE &nbsp;•&nbsp; SINGLE NOTES
+          </p>
+          <h1 className="text-5xl md:text-6xl font-extrabold tracking-tight text-white mb-2.5">
+            Play the{' '}
+            <span className="relative inline-block text-white">
+              {targetName}
+              <span className="absolute -bottom-1.5 left-0 w-full h-2.5 bg-[#38bdf8] rounded-full shadow-[0_0_14px_rgba(56,189,248,0.7)]" />
+            </span>
+          </h1>
+          <p className="text-sm md:text-base text-[#7dd3fc]/80 font-normal">
+            {instruction}
+          </p>
         </div>
 
-        {/* 3. Progressive 6-String Horizontal Fretboard Grid */}
-        <div className="w-full">
+        {/* ── 3. THE DASHBOARD: FRETBOARD CARD ────────────────────────── */}
+        <div className="w-full max-w-[1080px] rounded-3xl border border-[#0d2a38] bg-[#02070b]/90 backdrop-blur-md p-6 sm:p-8 shadow-[0_0_50px_rgba(6,182,212,0.06)] mb-8">
           <HorizontalFretboard
             chord={chordData}
             stringStatus={state.stringStatus}
+            anchorFingers={state.anchorFingers}
             isBlank={!chordData}
           />
         </div>
 
-        {/* 4. Acoustic Feedback Rings (Voice Activity Indicator) */}
-        <div className="mt-6 mb-2">
-          <AcousticRings state={state.agentState} />
+        {/* ── 4. MIC CONTROL & LIVE LISTENING BAR ─────────────────────── */}
+        <div className="flex items-center justify-center gap-6 mt-1">
+          {/* Circular Glowing Outer Pod with White Mic Button */}
+          <div className="relative flex items-center justify-center">
+            {/* Ambient Cyan Halo when listening */}
+            {isListening && (
+              <span className="absolute inset-0 w-20 h-20 -m-1 rounded-full border border-[#38bdf8]/30 animate-ping pointer-events-none" />
+            )}
+
+            {/* Dark pod around white button (as in reference image) */}
+            <div className="w-20 h-20 rounded-full border border-[#0e3b4d] bg-[#02131b] flex items-center justify-center shadow-[0_0_25px_rgba(56,189,248,0.2)]">
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleMic();
+                }}
+                className={`w-14 h-14 rounded-full flex items-center justify-center transition-all duration-300 shadow-md ${
+                  isMicMuted
+                    ? 'bg-[#2a1215] border-2 border-red-500/60'
+                    : isSpeaking
+                    ? 'bg-[#e0f2fe] ring-4 ring-[#38bdf8]/40 animate-pulse'
+                    : 'bg-white hover:scale-105 active:scale-95'
+                }`}
+                title={isMicMuted ? 'Microphone muted. Click to unmute' : 'Click to mute microphone'}
+              >
+                {isMicMuted ? (
+                  <MicOff size={22} className="text-red-500" />
+                ) : (
+                  <BlackMicIcon size={24} />
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Status Text Column */}
+          <div className="flex flex-col">
+            <span
+              className={`text-base font-semibold ${
+                isMicMuted ? 'text-red-400' : 'text-white'
+              }`}
+            >
+              {isMicMuted
+                ? 'Mic muted'
+                : isSpeaking
+                ? 'Zeplin is speaking'
+                : "I'm listening"}
+            </span>
+
+            {isSpeaking ? (
+              <span className="text-sm text-[#7dd3fc] max-w-sm leading-snug">
+                {state.feedbackText || 'Analyzing notes...'}
+              </span>
+            ) : (
+              <span
+                className={`text-sm ${
+                  isMicMuted ? 'text-red-400/70' : 'text-[#38bdf8]'
+                }`}
+              >
+                {isMicMuted
+                  ? 'Click the mic icon to unmute'
+                  : "Play the note when you're ready"}
+              </span>
+            )}
+          </div>
+
+          {/* Right Indicator: Speaking Wave or Idle Dots */}
+          <div className="ml-4 flex items-center">
+            {isSpeaking ? <SpeakingWave /> : <ListeningDots />}
+          </div>
         </div>
-      </section>
+      </main>
 
-      {/* ── 5. GLANCEABLE CAPTIONS (BOTTOM CENTER) ───────────────────── */}
-      <footer className="w-full max-w-[950px] mx-auto text-center pb-4 px-4">
-        <p className="text-base sm:text-lg md:text-[20px] font-normal text-[#E5E7EB] leading-relaxed tracking-normal">
-          {state.feedbackText ||
-            'Great choice! Place your 1st finger on the B string (1st fret), 2nd finger on the D string (2nd fret), and 3rd on the G string (2nd fret). Let me hear it!'}
-        </p>
-
-        {/* Real-time speech confirmation (subtle indicator) */}
-        {state.userSpeech && (
-          <p className="text-xs text-[#9CA3AF] mt-2 italic font-mono">
-            You: &ldquo;{state.userSpeech}&rdquo;
+      {/* ── 5. BOTTOM STATUS BAR / FOOTER ────────────────────────────── */}
+      <footer className="w-full flex items-center justify-between px-8 py-4 border-t border-[#0d1e2b]/60">
+        {/* Left: Glowing Cyan Dot + Tip Slideshow */}
+        <div className="flex items-center gap-2.5 max-w-2xl overflow-hidden">
+          <span className="w-2.5 h-2.5 rounded-full bg-[#38bdf8] shadow-[0_0_8px_#38bdf8] flex-shrink-0" />
+          <p
+            className={`text-xs md:text-sm text-slate-300 transition-opacity duration-300 truncate ${
+              tipVisible ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            <span className="font-bold text-white">Tip: </span>
+            <span className="text-[#7dd3fc]">{GUITAR_TIPS[tipIndex]}</span>
           </p>
-        )}
+        </div>
+
+        {/* Right: Lesson Index + Help Button */}
+        <div className="flex items-center gap-4 flex-shrink-0">
+          <span className="font-mono text-sm tracking-wide text-slate-400">
+            <strong className="text-white font-bold">
+              {String(lessonNum).padStart(2, '0')}
+            </strong>{' '}
+            / {String(totalLessons).padStart(2, '0')}
+          </span>
+          <button
+            onClick={(e) => e.stopPropagation()}
+            className="w-8 h-8 rounded-full border border-[#1e2e3d] bg-[#071118] text-slate-300 hover:text-white hover:border-[#38bdf8] flex items-center justify-center text-xs font-bold transition-colors"
+            title="Help & Shortcuts"
+          >
+            ?
+          </button>
+        </div>
       </footer>
-    </main>
+    </div>
   );
 }

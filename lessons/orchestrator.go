@@ -423,13 +423,13 @@ func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, trans
 		o.publishState(sess, dsp.ChordEvent{}, fmt.Sprintf("Switched target to %s.", display))
 		lines = append(lines, fmt.Sprintf("[Action]: Target chord successfully changed to %s on student request.", display))
 		lines = append(lines, fmt.Sprintf("[Tutor Instruction]: Confirm the chord switch to %s cheerfully and briefly guide their finger placements.", display))
-	} else if isGuitarOrChordInquiry(transcript) {
+	} else if isStrumPerformanceInquiry(transcript) {
 		step := sess.CurrentStep
 		lines = append(lines, fmt.Sprintf("[Lesson]: Exercise: %s (Target: %s, streak %d/%d)",
 			step.Name, displayName(step.TargetChord), sess.SuccessStreak, step.RepsToAdvance))
 		if len(sess.RecentStrums) == 0 {
 			lines = append(lines, "[Recent Strum Telemetry]: No guitar strum detected in this session yet.")
-			lines = append(lines, "[Tutor Instruction]: The student asked about guitar/chord, but no strum was detected yet. Tell them directly you didn't catch a strum and invite them to strum clearly close to the mic. Do NOT guess.")
+			lines = append(lines, "[Tutor Instruction]: The student asked how their strum sounded, but no strum was detected yet. Tell them directly you didn't catch a strum yet and invite them to strum clearly close to the mic. Do NOT guess.")
 		} else {
 			lines = append(lines, fmt.Sprintf("[Recent Strum Telemetry (last 5)]:\n%s", sess.FormatRecentTelemetry()))
 			lastStrum := sess.RecentStrums[len(sess.RecentStrums)-1]
@@ -437,8 +437,12 @@ func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, trans
 				displayName(lastStrum.DetectedChord), lastStrum.Confidence*100, lastStrum.BassNote))
 			lines = append(lines, "[Tutor Instruction]: The student asked about their playing. Answer factually using [Most Recent Strum Fact].")
 		}
+	} else if isGuitarTheoryOrKnowledgeQuestion(transcript) {
+		step := sess.CurrentStep
+		lines = append(lines, fmt.Sprintf("[Lesson Context]: Currently practicing %s.", displayName(step.TargetChord)))
+		lines = append(lines, "[Tutor Instruction]: The student is asking a music theory, guitar anatomy, or technique question. Answer directly, clearly, and concisely in 1-2 spoken sentences (under 30 words). Be factually accurate, encouraging, and do NOT demand a strum.")
 	} else {
-		lines = append(lines, "[Instruction]: The student is asking a conversational question or checking the mic (e.g. 'Can you hear me?', 'Who are you?'). Respond directly, naturally, and warmly. Do NOT mention guitar strums, practice, or chords.")
+		lines = append(lines, "[Instruction]: The student is asking a conversational question or checking the mic (e.g. 'Can you hear me?', 'Who are you?'). Respond directly, naturally, and warmly in 1-2 spoken sentences. Do NOT lecture them about practicing or chords.")
 	}
 	lines = append(lines, fmt.Sprintf("[Student says]: %s", transcript))
 
@@ -581,14 +585,54 @@ func formatMistakes(m map[MistakeType]int) string {
 	return strings.Join(parts, ", ")
 }
 
-// isGuitarOrChordInquiry detects if the student's question is asking about guitar playing,
-// chords, strums, or physical mechanics, rather than conversational greetings or mic checks.
-func isGuitarOrChordInquiry(text string) bool {
+// isStrumPerformanceInquiry detects if the student is asking about their physical playing,
+// a strum they just executed, or real-time feedback (e.g. "how did that sound?", "what was that chord?").
+func isStrumPerformanceInquiry(text string) bool {
 	q := strings.ToLower(text)
-	indicators := []string{"chord", "strum", "play", "played", "sound like", "what was that", "which chord", "fret", "string", "tuning"}
+	indicators := []string{
+		"sound like", "sounded like", "what was that", "how was that", "was that clean",
+		"did i play", "what chord did i", "how did i sound", "was that right",
+		"am i doing it right", "did that sound", "my strum", "was that a",
+	}
 	for _, ind := range indicators {
 		if strings.Contains(q, ind) {
 			return true
+		}
+	}
+	return false
+}
+
+// isGuitarTheoryOrKnowledgeQuestion detects if the student is asking a conceptual,
+// anatomical, or music-theory question about the guitar (e.g. "what is a fretboard?", "difference between note and chord").
+func isGuitarTheoryOrKnowledgeQuestion(text string) bool {
+	q := strings.ToLower(text)
+	indicators := []string{
+		"what is", "what are", "what's a", "what is a", "difference between",
+		"explain", "why is", "how does", "tell me about", "meaning of",
+		"fretboard", "fingerboard", "fret", "frets", "chord", "chords",
+		"note", "notes", "tuning", "tune", "capo", "strum", "strumming",
+		"pick", "plectrum", "action", "intonation", "scale", "scales",
+		"inversion", "major", "minor", "triad", "barre", "bridge", "nut",
+		"headstock", "octave", "interval", "tab", "tablature",
+	}
+	// Needs at least one conceptual indicator OR explicit guitar term
+	guitarTerms := []string{
+		"fretboard", "fingerboard", "capo", "tuning", "tablature",
+		"barre", "headstock", "bridge", "nut", "intonation", "fret", "frets",
+	}
+	for _, gt := range guitarTerms {
+		if strings.Contains(q, gt) {
+			return true
+		}
+	}
+	for _, ind := range indicators {
+		if strings.Contains(q, ind) {
+			// If it contains a guitar/music concept keyword, treat as theory question
+			if strings.Contains(q, "guitar") || strings.Contains(q, "chord") ||
+				strings.Contains(q, "note") || strings.Contains(q, "string") ||
+				strings.Contains(q, "music") || strings.Contains(q, "play") {
+				return true
+			}
 		}
 	}
 	return false

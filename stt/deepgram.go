@@ -66,6 +66,21 @@ func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, is
 		Channels:       1,
 		Endpointing:    "500",
 		VadEvents:      true,
+		Keywords: []string{
+			"fretboard:3.0",
+			"fret:2.5",
+			"frets:2.5",
+			"strum:2.0",
+			"strumming:2.0",
+			"chord:2.0",
+			"chords:2.0",
+			"inversion:2.0",
+			"tuning:2.0",
+			"capo:2.0",
+			"guitar:2.0",
+			"pick:2.0",
+			"barre:2.0",
+		},
 	}
 
 	cb := &deepgramCallback{

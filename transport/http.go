@@ -23,6 +23,7 @@ type HTTPServerConfig struct {
 	Store            *memory.SQLiteStore
 	Features         config.FeatureAvailability
 	MissingKeys      []string
+	WorkletScript    []byte
 }
 
 // ServeClient starts the embedded HTTP server, serving static frontend assets
@@ -32,25 +33,43 @@ type HTTPServerConfig struct {
 func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 	mux := http.NewServeMux()
 
-	// 1. Static client assets with explicit MIME headers for Windows compatibility
-	fileServer := http.FileServer(http.FS(clientFS))
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
-		if len(path) >= 4 && path[len(path)-4:] == ".css" {
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		} else if len(path) >= 3 && path[len(path)-3:] == ".js" {
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		} else if len(path) >= 4 && path[len(path)-4:] == ".mjs" {
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		} else if len(path) >= 5 && path[len(path)-5:] == ".wasm" {
-			w.Header().Set("Content-Type", "application/wasm")
-		} else if len(path) >= 4 && path[len(path)-4:] == ".svg" {
-			w.Header().Set("Content-Type", "image/svg+xml")
-		} else if len(path) >= 5 && path[len(path)-5:] == ".json" {
-			w.Header().Set("Content-Type", "application/json")
+	// 0. Serve the AudioWorklet directly from embedded source memory
+	mux.HandleFunc("/worklet/guitar-dsp-processor.js", func(w http.ResponseWriter, r *http.Request) {
+		if len(cfg.WorkletScript) == 0 {
+			http.NotFound(w, r)
+			return
 		}
-		fileServer.ServeHTTP(w, r)
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		_, _ = w.Write(cfg.WorkletScript)
 	})
+
+	// 1. Static client assets with explicit MIME headers for Windows compatibility
+	if clientFS != nil {
+		fileServer := http.FileServer(http.FS(clientFS))
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			path := r.URL.Path
+			if len(path) >= 4 && path[len(path)-4:] == ".css" {
+				w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			} else if len(path) >= 3 && path[len(path)-3:] == ".js" {
+				w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			} else if len(path) >= 4 && path[len(path)-4:] == ".mjs" {
+				w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			} else if len(path) >= 5 && path[len(path)-5:] == ".wasm" {
+				w.Header().Set("Content-Type", "application/wasm")
+			} else if len(path) >= 4 && path[len(path)-4:] == ".svg" {
+				w.Header().Set("Content-Type", "image/svg+xml")
+			} else if len(path) >= 5 && path[len(path)-5:] == ".json" {
+				w.Header().Set("Content-Type", "application/json")
+			}
+			fileServer.ServeHTTP(w, r)
+		})
+	} else {
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte("Frontend UI not built. Run `npm run build` in frontend/ to generate client/.\n"))
+		})
+	}
 
 	// 2. Token minting endpoint (/api/token)
 	mux.HandleFunc("/api/token", func(w http.ResponseWriter, r *http.Request) {

@@ -2,8 +2,7 @@ package main
 
 import (
 	"context"
-	"embed"
-	"io/fs"
+	_ "embed"
 	"log"
 	"os"
 	"os/signal"
@@ -17,16 +16,13 @@ import (
 	"github.com/Abhinav-Rao24/Zeplin/tts"
 )
 
-//go:embed all:client
-var clientFS embed.FS
-
-//go:embed client/worklet/guitar-dsp-processor.js
+//go:embed frontend/public/worklet/guitar-dsp-processor.js
 var workletScript []byte
 
 func main() {
 	log.Println("Starting Zeplin Guitar Co-Pilot...")
 	if len(workletScript) == 0 {
-		log.Fatal("Embedded AudioWorklet client/worklet/guitar-dsp-processor.js is empty")
+		log.Fatal("Embedded AudioWorklet frontend/public/worklet/guitar-dsp-processor.js is empty")
 	}
 	log.Printf("Embedded AudioWorklet verified (%d bytes)", len(workletScript))
 
@@ -84,11 +80,7 @@ func main() {
 	defer orchestrator.Close()
 	log.Println("Lesson orchestrator initialized with SQLite persistence.")
 
-	// ── HTTP Client Server (embed.FS + /api/token → localhost:8080) ────────
-	subFS, err := fs.Sub(clientFS, "client")
-	if err != nil {
-		log.Fatalf("Failed to sub into client FS: %v", err)
-	}
+	// ── HTTP Client Server (/worklet + /api/* + optional UI) ───────────────
 	transport.ServeClient(transport.HTTPServerConfig{
 		Port:             cfg.HTTPPort,
 		LivekitURL:       cfg.LivekitURL,
@@ -98,7 +90,8 @@ func main() {
 		Store:            sqlStore,
 		Features:         cfg.Features,
 		MissingKeys:      cfg.MissingKeys,
-	}, subFS)
+		WorkletScript:    workletScript,
+	}, getClientFS())
 	log.Printf("Client available at http://localhost:%s", cfg.HTTPPort)
 
 	// ── LiveKit Room Connection ────────────────────────────────────────────

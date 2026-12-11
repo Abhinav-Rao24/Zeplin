@@ -431,7 +431,8 @@ func (o *Orchestrator) StartSession(sessionID string) {
 
 
 	var greeting string
-	if sess.CurriculumIdx > 0 {
+	_, _, currIdx := sess.SnapshotStep()
+	if currIdx > 0 {
 		greeting = fmt.Sprintf("Welcome back! Take a look at the fretboard and give it a strum whenever you're ready.")
 	} else {
 		greeting = "Hey! I'm Zeplin, your guitar co-pilot. Check out the chord diagram on screen and strum when you feel ready."
@@ -697,16 +698,17 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 
 	// ── Case 1: Correct chord, clean voicing ─────────────────────────────
 	if isClean {
-		step := sess.CurrentStep
+		step, _, _ := sess.SnapshotStep()
 		var transitionMeasured *dsp.TransitionStats
 
 		if step.Exercise == ExerciseTransition && onsetMs > 0 {
+			const minTransitionGapMs = 250
 			const maxTransitionGapMs = 30000
 			sess.mu.Lock()
 			prevChord := sess.LastCleanChord
 			prevTs := sess.LastCleanTimestampMs
-			if prevChord != "" && prevChord != target && prevTs > 0 && onsetMs > prevTs && (onsetMs-prevTs) <= maxTransitionGapMs {
-				gapMs := onsetMs - prevTs
+			gapMs := onsetMs - prevTs
+			if prevChord != "" && prevChord != target && prevTs > 0 && gapMs >= minTransitionGapMs && gapMs <= maxTransitionGapMs {
 				key := prevChord + "->" + target
 				st := sess.TransitionHistory[key]
 				if st == nil {
@@ -851,7 +853,7 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 
 // onExerciseComplete handles curriculum advancement when the streak target is reached.
 func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEvent) {
-	step := sess.CurrentStep
+	step, _, _ := sess.SnapshotStep()
 
 	if step.Exercise == ExerciseTransition {
 		sess.mu.Lock()
@@ -876,14 +878,14 @@ func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEven
 	// Advance to next curriculum step
 	advanced := sess.AdvanceStep()
 	if advanced {
+		nextStep, nextStreak, nextIdx := sess.SnapshotStep()
 		if o.store != nil {
-			_ = o.store.SaveCurriculumProgress(sess.SessionID, sess.CurriculumIdx+1, sess.SuccessStreak, nil)
+			_ = o.store.SaveCurriculumProgress(sess.SessionID, nextIdx+1, nextStreak, nil)
 		}
-		nextDef := ChordByName(sess.CurrentStep.TargetChord)
+		nextDef := ChordByName(nextStep.TargetChord)
 		if nextDef != nil {
 			msg := fmt.Sprintf("Excellent! Now let's learn %s.", nextDef.DisplayName)
 			sess.mu.Lock()
-			nextStep := sess.CurrentStep
 			shouldSpeakAnchor := nextStep.Exercise == ExerciseTransition && !sess.AnchorCueSpoken
 			if shouldSpeakAnchor {
 				sess.AnchorCueSpoken = true
@@ -1015,21 +1017,21 @@ func (o *Orchestrator) prepareSpeechOnFastPath(sessionID string, transcript stri
 		o.AdvanceChord(sessionID)
 		return speechPrepResult{shouldCallLLM: false}
 	} else if isStrumPerformanceInquiry(transcript) {
-		step := sess.CurrentStep
+		step, streak, _ := sess.SnapshotStep()
 		lines = append(lines, fmt.Sprintf("[Lesson]: Exercise: %s (Target: %s, streak %d/%d)",
-			step.Name, displayName(step.TargetChord), sess.SuccessStreak, step.RepsToAdvance))
-		if len(sess.RecentStrums) == 0 {
+			step.Name, displayName(step.TargetChord), streak, step.RepsToAdvance))
+		lastStrum, hasStrum := sess.LastStrumSnapshot()
+		if !hasStrum {
 			lines = append(lines, "[Recent Strum Telemetry]: No guitar strum detected in this session yet.")
 			lines = append(lines, "[Tutor Instruction]: The student asked how their strum sounded, but no strum was detected yet. Tell them directly you didn't catch a strum yet and invite them to strum clearly close to the mic. Do NOT guess.")
 		} else {
 			lines = append(lines, fmt.Sprintf("[Recent Strum Telemetry (last 5)]:\n%s", sess.FormatRecentTelemetry()))
-			lastStrum := sess.RecentStrums[len(sess.RecentStrums)-1]
 			lines = append(lines, fmt.Sprintf("[Most Recent Strum Fact]: Detected as %s (confidence %.0f%%, bass %s)",
 				displayName(lastStrum.DetectedChord), lastStrum.Confidence*100, lastStrum.BassNote))
 			lines = append(lines, "[Tutor Instruction]: The student asked about their playing. Answer factually using [Most Recent Strum Fact].")
 		}
 	} else if isGuitarTheoryOrKnowledgeQuestion(transcript) {
-		step := sess.CurrentStep
+		step, _, _ := sess.SnapshotStep()
 		lines = append(lines, fmt.Sprintf("[Lesson Context]: Currently practicing %s.", displayName(step.TargetChord)))
 		lines = append(lines, "[Tutor Instruction]: The student is asking a music theory, guitar anatomy, or technique question. Answer directly, clearly, and concisely in 1-2 spoken sentences (under 30 words). Be factually accurate, encouraging, and do NOT demand a strum.")
 	} else {
@@ -1137,6 +1139,7 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 	sess.mu.Lock()
 	tr := sess.LastTransition
 	step := sess.CurrentStep
+	streak := sess.SuccessStreak
 	sess.mu.Unlock()
 	var anchors []dsp.AnchorFinger
 	if step.Exercise == ExerciseTransition {
@@ -1155,7 +1158,7 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 		Event:                 "lesson_state_update",
 		TargetChord:           activeTarget,
 		TargetFrets:           targetFrets,
-		CurrentStreak:         sess.SuccessStreak,
+		CurrentStreak:         streak,
 		FeedbackText:          feedback,
 		StringStatus:          make([]string, 6),
 		Transition:            tr,

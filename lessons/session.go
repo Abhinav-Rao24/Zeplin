@@ -232,6 +232,23 @@ func (s *LessonSession) RecordMistake(m MistakeType) {
 	s.MistakeLog[m]++
 }
 
+// SnapshotStep returns an atomic copy of (CurrentStep, SuccessStreak, CurriculumIdx).
+func (s *LessonSession) SnapshotStep() (LessonStep, int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.CurrentStep, s.SuccessStreak, s.CurriculumIdx
+}
+
+// LastStrumSnapshot returns the latest StrumRecord if any exist.
+func (s *LessonSession) LastStrumSnapshot() (StrumRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.RecentStrums) == 0 {
+		return StrumRecord{}, false
+	}
+	return s.RecentStrums[len(s.RecentStrums)-1], true
+}
+
 // ActiveTarget returns the chord the student should be playing right now,
 // taking into account which side of a chord transition they're on.
 func (s *LessonSession) ActiveTarget() string {

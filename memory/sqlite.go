@@ -335,6 +335,9 @@ func (s *SQLiteStore) GetChordProgress(studentID, chordID string) (currentStreak
 // SaveTransitionTiming records a chord transition duration (in ms) for a chord pair,
 // updating the per-pair best time and rolling average (exact mean for first 5, then 5-sample EMA).
 func (s *SQLiteStore) SaveTransitionTiming(studentID, fromChord, toChord string, durationMs int64) (bestMs int64, avgMs float64, attempts int, err error) {
+	if durationMs < 250 || durationMs > 30000 {
+		return 0, 0, 0, fmt.Errorf("transition duration %dms out of valid bounds [250, 30000]", durationMs)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 

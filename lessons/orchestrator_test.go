@@ -1321,4 +1321,99 @@ func TestPerStringDiagnosticsDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestTransitionGapLowerBoundDropsDoubleTrigger(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := memory.NewSQLiteStore(tmpDir + "/gap_lower_bound.db")
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	defer store.Close()
+
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {})
+	defer orch.Close()
+	orch.SetStore(store)
+
+	sessionID := "student-double-trigger"
+	sess := orch.GetOrCreateSession(sessionID)
+	sess.setStep(2) // Em -> Am transition, RepsToAdvance = 4
+
+	// 4 clean E_Minor strums -> flips to A_Minor
+	for _, ts := range []int64{1000, 1500, 2000, 2500} {
+		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
+			DetectedChord: "E_Minor",
+			Confidence:    0.95,
+			OnsetMs:       ts,
+		})
+	}
+
+	// Valid switch: 2500 -> 3700 (1200ms) -> BestMs = 1200, flips back to E_Minor
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
+		DetectedChord: "A_Minor",
+		Confidence:    0.95,
+		OnsetMs:       3700,
+	})
+	best, _, attempts, err := store.GetTransitionTiming(sessionID, "E_Minor", "A_Minor")
+	if err != nil || best != 1200 || attempts != 1 {
+		t.Fatalf("expected valid Em->Am best=1200 attempts=1, got best=%d attempts=%d err=%v", best, attempts, err)
+	}
+
+	// Double-trigger switch: 3700 -> 3740 (40ms < 250ms) -> MUST be rejected
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
+		DetectedChord: "E_Minor",
+		Confidence:    0.95,
+		OnsetMs:       3740,
+	})
+	badBest, _, badAttempts, err := store.GetTransitionTiming(sessionID, "A_Minor", "E_Minor")
+	if err != nil {
+		t.Fatalf("GetTransitionTiming error: %v", err)
+	}
+	if badBest != 0 || badAttempts != 0 {
+		t.Fatalf("expected double-trigger (<250ms) not to persist, got best=%d attempts=%d", badBest, badAttempts)
+	}
+	// Em->Am BestMs must remain unchanged
+	bestAfter, _, _, _ := store.GetTransitionTiming(sessionID, "E_Minor", "A_Minor")
+	if bestAfter != 1200 {
+		t.Fatalf("expected Em->Am BestMs to remain 1200, got %d", bestAfter)
+	}
+}
+
+func TestConcurrentSetTargetChordAndFastPathRace(t *testing.T) {
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {})
+	defer orch.Close()
+
+	sessionID := "student-race-test"
+	_ = orch.GetOrCreateSession(sessionID)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Goroutine 1: simulates DataChannel setting target chords concurrently
+	go func() {
+		defer wg.Done()
+		chords := []string{"E_Minor", "A_Minor", "G_Major", "C_Major"}
+		for i := 0; i < 60; i++ {
+			orch.SetTargetChord(sessionID, chords[i%len(chords)])
+		}
+	}()
+
+	// Goroutine 2: simulates fast-path chord events arriving concurrently
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 60; i++ {
+			orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+				Version:       dsp.ChordEventVersion,
+				DetectedChord: "E_Minor",
+				Confidence:    0.94,
+				BassNote:      "E2",
+				OnsetMs:       int64(1000 + i*300),
+			})
+		}
+	}()
+
+	wg.Wait()
+}
+
 

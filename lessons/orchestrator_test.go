@@ -1,8 +1,11 @@
 package lessons
 
 import (
+	"context"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Abhinav-Rao24/Zeplin/dsp"
 	"github.com/Abhinav-Rao24/Zeplin/memory"
@@ -781,6 +784,86 @@ func TestAnchorFingerCuesAndCurriculumPairs(t *testing.T) {
 	}
 	if len(last.AnchorFingers) != 1 || last.AnchorFingers[0].StringIndex != 2 || last.AnchorFingers[0].Fret != 2 {
 		t.Errorf("Expected UIStateUpdate.AnchorFingers to contain D string fret 2, got %+v", last.AnchorFingers)
+	}
+}
+
+type blockingBrainRunner struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingBrainRunner) ProcessTurn(ctx context.Context, sessionID string, text string) error {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	select {
+	case <-b.release:
+	case <-time.After(5 * time.Second):
+	}
+	return nil
+}
+
+func TestFastPathUnblockedBy5sSlowLLM(t *testing.T) {
+	var mu sync.Mutex
+	var updates []dsp.UIStateUpdate
+
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		mu.Lock()
+		updates = append(updates, u)
+		mu.Unlock()
+	})
+	defer orch.Close()
+
+	blocker := &blockingBrainRunner{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	defer close(blocker.release)
+
+	orch.SetBrainRunner(blocker)
+	orch.SetLLMTimeout(150 * time.Millisecond)
+
+	sessionID := "student-fast-slow"
+
+	// 1. Trigger slow LLM path and wait until it is actively blocked for 5s
+	go orch.HandleSpeech(context.Background(), sessionID, "What is a fretboard?")
+	select {
+	case <-blocker.started:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("Slow LLM path did not start within 1s")
+	}
+
+	// 2. Immediately send chord event on fast path and assert it completes promptly
+	start := time.Now()
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		DetectedChord: "G_Major",
+		Confidence:    0.91,
+		BassNote:      "G2",
+		TimestampMs:   1000,
+	})
+	elapsed := time.Since(start)
+
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("Fast path chord feedback took too long while LLM blocked: %v", elapsed)
+	}
+
+	mu.Lock()
+	count := len(updates)
+	var lastFb string
+	if count > 0 {
+		lastFb = updates[count-1].FeedbackText
+	}
+	mu.Unlock()
+
+	if count == 0 || !containsStr(lastFb, "G major") {
+		t.Fatalf("Expected immediate chord feedback on UIStateUpdate, got count=%d lastFb=%q", count, lastFb)
+	}
+
+	// 3. Wait past the 150ms LLM timeout and verify the stale 5s LLM call is dropped
+	time.Sleep(250 * time.Millisecond)
+	if dropped := orch.DroppedLateReplies(); dropped != 1 {
+		t.Errorf("Expected 1 dropped late LLM reply, got %d", dropped)
 	}
 }
 

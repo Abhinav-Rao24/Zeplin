@@ -7,6 +7,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Abhinav-Rao24/Zeplin/brain"
@@ -36,17 +37,49 @@ type AgentStateChecker interface {
 	IsSpeakingOrThinking() bool
 }
 
+// BrainRunner abstracts the slow-path LLM conversational turn processor.
+type BrainRunner interface {
+	ProcessTurn(ctx context.Context, sessionID string, text string) error
+}
+
+type fastTaskKind int
+
+const (
+	fastChord fastTaskKind = iota
+	fastSpeechPrep
+)
+
+type speechPrepResult struct {
+	enriched      string
+	shouldCallLLM bool
+}
+
+type fastTask struct {
+	kind       fastTaskKind
+	sessionID  string
+	evt        dsp.ChordEvent
+	transcript string
+	prepReply  chan speechPrepResult
+	done       chan struct{}
+}
+
+type llmTask struct {
+	ctx       context.Context
+	sessionID string
+	enriched  string
+	done      chan error
+}
+
 // Orchestrator is the central pedagogical coordinator. It receives two
 // types of input:
-//   - HandleChordEvent: structured DSP telemetry from the browser AudioWorklet
-//   - HandleSpeech: finalized STT transcripts from the student
+//   - HandleChordEvent: structured DSP telemetry from the browser AudioWorklet (fast path)
+//   - HandleSpeech: finalized STT transcripts from the student (slow path)
 //
-// It emits spoken feedback via the TTS engine and visual state via the
-// DataChannel publisher. The architecture is deliberately rule-based for
-// chord evaluation (sub-100ms response, no LLM call per strum) and
-// LLM-backed only for conversational student questions.
+// Fast path (chord evaluation, coaching lines, UI updates) and slow path (LLM)
+// run on separate goroutines, share no mutable state, and communicate only via channels.
 type Orchestrator struct {
 	brain        *brain.Brain
+	brainRunner  BrainRunner
 	tts          *tts.DeepgramStreamTTS
 	publisher    FeedbackPublisher
 	store        Store
@@ -59,6 +92,15 @@ type Orchestrator struct {
 	lastFeedbackAt   time.Time
 	lastFeedbackText string
 	feedbackCooldown time.Duration
+
+	// Dedicated fast/slow/TTS channels and lifecycle
+	fastCh             chan fastTask
+	slowCh             chan llmTask
+	ttsCh              chan string
+	llmTimeout         time.Duration
+	droppedLateReplies atomic.Int64
+	ctx                context.Context
+	cancel             context.CancelFunc
 
 	// OnInterrupt is invoked when a genuine physical strum arrives while the agent is speaking
 	OnInterrupt func(sessionID string)
@@ -88,14 +130,144 @@ func (o *Orchestrator) TriggerInterrupt(sessionID string) {
 	}
 }
 
-// NewOrchestrator creates a new Orchestrator.
+// NewOrchestrator creates a new Orchestrator and starts its fast, slow, and TTS worker goroutines.
 func NewOrchestrator(b *brain.Brain, t *tts.DeepgramStreamTTS, pub FeedbackPublisher) *Orchestrator {
-	return &Orchestrator{
+	ctx, cancel := context.WithCancel(context.Background())
+	var runner BrainRunner
+	if b != nil {
+		runner = b
+	}
+	o := &Orchestrator{
 		brain:            b,
+		brainRunner:      runner,
 		tts:              t,
 		publisher:        pub,
 		sessions:         make(map[string]*LessonSession),
 		feedbackCooldown: 1500 * time.Millisecond,
+		fastCh:           make(chan fastTask, 64),
+		slowCh:           make(chan llmTask, 16),
+		ttsCh:            make(chan string, 32),
+		llmTimeout:       5 * time.Second,
+		ctx:              ctx,
+		cancel:           cancel,
+	}
+	go o.fastPathLoop()
+	go o.slowPathLoop()
+	go o.ttsLoop()
+	return o
+}
+
+// Close shuts down the orchestrator's background worker goroutines.
+func (o *Orchestrator) Close() {
+	if o.cancel != nil {
+		o.cancel()
+	}
+}
+
+// SetBrainRunner overrides the slow-path LLM runner (useful for tests).
+func (o *Orchestrator) SetBrainRunner(runner BrainRunner) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.brainRunner = runner
+}
+
+// SetLLMTimeout configures the per-turn timeout for the slow LLM path.
+func (o *Orchestrator) SetLLMTimeout(d time.Duration) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.llmTimeout = d
+}
+
+// DroppedLateReplies returns the number of LLM replies dropped because they exceeded llmTimeout.
+func (o *Orchestrator) DroppedLateReplies() int64 {
+	return o.droppedLateReplies.Load()
+}
+
+func (o *Orchestrator) fastPathLoop() {
+	for {
+		select {
+		case <-o.ctx.Done():
+			return
+		case task := <-o.fastCh:
+			switch task.kind {
+			case fastChord:
+				o.handleChordEventFast(task.sessionID, task.evt)
+				if task.done != nil {
+					close(task.done)
+				}
+			case fastSpeechPrep:
+				res := o.prepareSpeechOnFastPath(task.sessionID, task.transcript)
+				if task.prepReply != nil {
+					task.prepReply <- res
+				}
+				if task.done != nil {
+					close(task.done)
+				}
+			}
+		}
+	}
+}
+
+func (o *Orchestrator) slowPathLoop() {
+	for {
+		select {
+		case <-o.ctx.Done():
+			return
+		case task := <-o.slowCh:
+			err := o.runLLMTurn(task)
+			if task.done != nil {
+				task.done <- err
+			}
+		}
+	}
+}
+
+func (o *Orchestrator) runLLMTurn(task llmTask) error {
+	o.mu.Lock()
+	runner := o.brainRunner
+	timeout := o.llmTimeout
+	o.mu.Unlock()
+
+	if runner == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+
+	turnCtx, cancel := context.WithTimeout(task.ctx, timeout)
+	defer cancel()
+
+	resCh := make(chan error, 1)
+	go func() {
+		resCh <- runner.ProcessTurn(turnCtx, task.sessionID, task.enriched)
+	}()
+
+	select {
+	case err := <-resCh:
+		if turnCtx.Err() != nil {
+			o.droppedLateReplies.Add(1)
+			log.Printf("[Orchestrator] Dropped late LLM reply for %s (timeout %v)", task.sessionID, timeout)
+			return turnCtx.Err()
+		}
+		return err
+	case <-turnCtx.Done():
+		o.droppedLateReplies.Add(1)
+		log.Printf("[Orchestrator] Dropped late LLM reply for %s (exceeded %v)", task.sessionID, timeout)
+		return turnCtx.Err()
+	}
+}
+
+func (o *Orchestrator) ttsLoop() {
+	for {
+		select {
+		case <-o.ctx.Done():
+			return
+		case text := <-o.ttsCh:
+			if o.tts != nil {
+				o.tts.Speak(text)
+			}
+		}
 	}
 }
 
@@ -319,9 +491,28 @@ func (o *Orchestrator) SetSpeechActive(sessionID string, active bool) {
 
 // ── Chord Event Handler ────────────────────────────────────────────────────
 
-// HandleChordEvent processes a confirmed chord detection from the browser DSP engine.
-// This runs on the DataChannel receive goroutine and must return promptly.
+// HandleChordEvent dispatches a confirmed chord detection onto the dedicated fast-path
+// goroutine and waits for the non-blocking rule evaluation and UI update to complete.
+// Fast-path evaluation never waits on Groq or TTS calls.
 func (o *Orchestrator) HandleChordEvent(sessionID string, evt dsp.ChordEvent) {
+	done := make(chan struct{})
+	select {
+	case o.fastCh <- fastTask{
+		kind:      fastChord,
+		sessionID: sessionID,
+		evt:       evt,
+		done:      done,
+	}:
+	case <-o.ctx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-o.ctx.Done():
+	}
+}
+
+func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent) {
 	sess := o.GetOrCreateSession(sessionID)
 
 	// ── Milestone 2: Instrument Strum Barge-In with Acoustic Echo Guard ────
@@ -614,10 +805,62 @@ func (o *Orchestrator) CloseSession(sessionID string) {
 
 // ── Speech Handler ─────────────────────────────────────────────────────────
 
-// HandleSpeech processes a finalized STT transcript. It enriches the
-// student's question with lesson context before routing to the LLM brain,
-// giving the brain factual grounding for its answer.
+// HandleSpeech prepares immutable lesson context on the fast-path goroutine via channels
+// and dispatches LLM conversation turns onto the dedicated slow-path queue/goroutine.
 func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, transcript string) {
+	prepReply := make(chan speechPrepResult, 1)
+	select {
+	case o.fastCh <- fastTask{
+		kind:       fastSpeechPrep,
+		sessionID:  sessionID,
+		transcript: transcript,
+		prepReply:  prepReply,
+	}:
+	case <-ctx.Done():
+		return
+	case <-o.ctx.Done():
+		return
+	}
+
+	var prep speechPrepResult
+	select {
+	case prep = <-prepReply:
+	case <-ctx.Done():
+		return
+	case <-o.ctx.Done():
+		return
+	}
+
+	if !prep.shouldCallLLM {
+		return
+	}
+
+	log.Printf("[Orchestrator] Routing speech to brain: %q", transcript)
+	done := make(chan error, 1)
+	select {
+	case o.slowCh <- llmTask{
+		ctx:       ctx,
+		sessionID: sessionID,
+		enriched:  prep.enriched,
+		done:      done,
+	}:
+	case <-ctx.Done():
+		return
+	case <-o.ctx.Done():
+		return
+	}
+
+	select {
+	case err := <-done:
+		if err != nil {
+			log.Printf("[Orchestrator] Brain error: %v", err)
+		}
+	case <-ctx.Done():
+	case <-o.ctx.Done():
+	}
+}
+
+func (o *Orchestrator) prepareSpeechOnFastPath(sessionID string, transcript string) speechPrepResult {
 	sess := o.GetOrCreateSession(sessionID)
 
 	var lines []string
@@ -634,7 +877,7 @@ func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, trans
 		lines = append(lines, fmt.Sprintf("[Tutor Instruction]: Confirm the chord switch to %s cheerfully and briefly guide their finger placements.", display))
 	} else if isAdvanceIntent(transcript) {
 		o.AdvanceChord(sessionID)
-		return
+		return speechPrepResult{shouldCallLLM: false}
 	} else if isStrumPerformanceInquiry(transcript) {
 		step := sess.CurrentStep
 		lines = append(lines, fmt.Sprintf("[Lesson]: Exercise: %s (Target: %s, streak %d/%d)",
@@ -658,11 +901,9 @@ func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, trans
 	}
 	lines = append(lines, fmt.Sprintf("[Student says]: %s", transcript))
 
-	enriched := strings.Join(lines, "\n")
-	log.Printf("[Orchestrator] Routing speech to brain: %q", transcript)
-
-	if err := o.brain.ProcessTurn(ctx, sessionID, enriched); err != nil {
-		log.Printf("[Orchestrator] Brain error: %v", err)
+	return speechPrepResult{
+		enriched:      strings.Join(lines, "\n"),
+		shouldCallLLM: true,
 	}
 }
 
@@ -702,7 +943,11 @@ func (o *Orchestrator) speak(text string) {
 	if o.tts == nil {
 		return
 	}
-	o.tts.Speak(text)
+	select {
+	case o.ttsCh <- text:
+	default:
+		log.Printf("[TTS] Queue full, dropping utterance: %q", text)
+	}
 }
 
 // speakCooled emits speech only if the feedback text differs from the last
@@ -715,7 +960,7 @@ func (o *Orchestrator) speakCooled(text string) {
 	}
 	o.lastFeedbackText = text
 	o.lastFeedbackAt = time.Now()
-	go o.speak(text) // non-blocking to avoid holding the mutex during TTS I/O
+	o.speak(text)
 }
 
 // PublishFeedback pushes conversational text or tip to the UI.

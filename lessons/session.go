@@ -2,6 +2,7 @@ package lessons
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -87,6 +88,12 @@ type LessonSession struct {
 	LastTransition       *dsp.TransitionStats
 	TransitionHistory    map[string]*dsp.TransitionStats
 
+	// Strum regularity tracking within the current chord hold
+	ChordHoldTimestamps []int64
+	LastStrumMeanMs     float64
+	LastStrumCV         float64
+	StrumRhythmCoached  bool
+
 	// Mistake frequency map for personalized coaching
 	MistakeLog map[MistakeType]int
 
@@ -129,6 +136,59 @@ func (s *LessonSession) setStep(idx int) {
 	s.LastCleanChord = ""
 	s.LastCleanTimestampMs = 0
 	s.LastTransition = nil
+	s.ResetStrumHold()
+}
+
+// ResetStrumHold clears inter-strum rhythm tracking for a new chord hold.
+func (s *LessonSession) ResetStrumHold() {
+	s.ChordHoldTimestamps = nil
+	s.LastStrumMeanMs = 0
+	s.LastStrumCV = 0
+	s.StrumRhythmCoached = false
+}
+
+// RecordStrumOnset records a strum timestamp within the current chord hold and
+// returns (meanIntervalMs, coefficientOfVariation, enoughSamples).
+// Requires at least 3 strums (2 inter-strum intervals) to compute regularity.
+func (s *LessonSession) RecordStrumOnset(timestampMs int64) (meanMs float64, cv float64, ok bool) {
+	if timestampMs <= 0 {
+		return 0, 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if n := len(s.ChordHoldTimestamps); n > 0 && timestampMs <= s.ChordHoldTimestamps[n-1] {
+		return s.LastStrumMeanMs, s.LastStrumCV, len(s.ChordHoldTimestamps) >= 3
+	}
+	s.ChordHoldTimestamps = append(s.ChordHoldTimestamps, timestampMs)
+
+	if len(s.ChordHoldTimestamps) < 3 {
+		return 0, 0, false
+	}
+
+	intervals := make([]float64, 0, len(s.ChordHoldTimestamps)-1)
+	var sum float64
+	for i := 1; i < len(s.ChordHoldTimestamps); i++ {
+		dt := float64(s.ChordHoldTimestamps[i] - s.ChordHoldTimestamps[i-1])
+		intervals = append(intervals, dt)
+		sum += dt
+	}
+	mean := sum / float64(len(intervals))
+	if mean <= 0 {
+		return 0, 0, false
+	}
+
+	var sqDiff float64
+	for _, dt := range intervals {
+		d := dt - mean
+		sqDiff += d * d
+	}
+	stddev := math.Sqrt(sqDiff / float64(len(intervals)))
+	cv = stddev / mean
+
+	s.LastStrumMeanMs = mean
+	s.LastStrumCV = cv
+	return mean, cv, true
 }
 
 // AdvanceStep moves to the next curriculum step. Returns true if advanced,
@@ -168,6 +228,7 @@ func (s *LessonSession) FlipTransition() {
 	defer s.mu.Unlock()
 	if s.CurrentStep.Exercise == ExerciseTransition {
 		s.TransitionTurn = 1 - s.TransitionTurn
+		s.ResetStrumHold()
 	}
 }
 

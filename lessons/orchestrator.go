@@ -258,6 +258,7 @@ func (o *Orchestrator) SetTargetChordQuiet(sessionID, chordName string) {
 	sess.mu.Lock()
 	sess.CurrentStep.TargetChord = chordName
 	sess.SuccessStreak = 0
+	sess.ResetStrumHold()
 	sess.mu.Unlock()
 
 	// Restore progress for newly selected chord
@@ -285,6 +286,7 @@ func (o *Orchestrator) SetTargetChord(sessionID, chordName string) {
 	sess.mu.Lock()
 	sess.CurrentStep.TargetChord = chordName
 	sess.SuccessStreak = 0
+	sess.ResetStrumHold()
 	sess.mu.Unlock()
 
 	// 3. Restore saved progress for newly targeted chord
@@ -424,6 +426,7 @@ func (o *Orchestrator) HandleChordEvent(sessionID string, evt dsp.ChordEvent) {
 			}
 		}
 
+		_, strumCV, enoughForRhythm := sess.RecordStrumOnset(evt.TimestampMs)
 		streak := sess.IncrStreak()
 
 		if streak >= step.RepsToAdvance {
@@ -434,6 +437,21 @@ func (o *Orchestrator) HandleChordEvent(sessionID string, evt dsp.ChordEvent) {
 				o.speak(msg)
 				o.publishState(sess, evt, msg)
 				return
+			}
+			// Coach strum regularity only after 3+ strums that are clearly uneven (CV >= 0.25)
+			if enoughForRhythm && strumCV >= 0.25 {
+				sess.mu.Lock()
+				alreadyCoached := sess.StrumRhythmCoached
+				if !alreadyCoached {
+					sess.StrumRhythmCoached = true
+				}
+				sess.mu.Unlock()
+				if !alreadyCoached {
+					msg := "Keep your strums steady — try counting an even beat."
+					o.speakCooled(msg)
+					o.publishState(sess, evt, msg)
+					return
+				}
 			}
 			// Sparse positive reinforcement — not every strum, only key moments.
 			if streak == 1 {

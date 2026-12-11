@@ -646,4 +646,81 @@ func TestChordTransitionTimingSyntheticStream(t *testing.T) {
 	}
 }
 
+func TestStrumRegularityRegularAndIrregular(t *testing.T) {
+	var updates []dsp.UIStateUpdate
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		updates = append(updates, u)
+	})
+
+	// 1. Regular stream on C_Major (Step 5, index 4, RepsToAdvance = 5)
+	// Intervals: 500, 510, 490, 500 ms -> mean = 500ms, CV ~ 0.014 (well below 0.25)
+	regSession := "student-regular-rhythm"
+	regSess := orch.GetOrCreateSession(regSession)
+	regSess.setStep(4) // C_Major, RepsToAdvance = 5
+
+	for _, ts := range []int64{1000, 1500, 2010, 2500} {
+		orch.HandleChordEvent(regSession, dsp.ChordEvent{
+			DetectedChord: "C_Major",
+			Confidence:    0.95,
+			BassNote:      "C3",
+			TimestampMs:   ts,
+		})
+	}
+	if regSess.LastStrumMeanMs != 500 {
+		t.Errorf("Expected mean 500ms for regular stream, got %.2f", regSess.LastStrumMeanMs)
+	}
+	if regSess.LastStrumCV >= 0.05 {
+		t.Errorf("Expected low CV (<0.05) for regular stream, got %.4f", regSess.LastStrumCV)
+	}
+	if regSess.StrumRhythmCoached {
+		t.Errorf("Expected no rhythm coaching on a regular run")
+	}
+	for _, u := range updates {
+		if containsStr(u.FeedbackText, "steady") {
+			t.Errorf("Did not expect rhythm coaching feedback on regular run, got %q", u.FeedbackText)
+		}
+	}
+
+	// 2. Irregular stream on C_Major
+	// Intervals: 300ms, 1200ms, 350ms -> clearly uneven (CV > 0.5)
+	updates = nil
+	irregSession := "student-irregular-rhythm"
+	irregSess := orch.GetOrCreateSession(irregSession)
+	irregSess.setStep(4) // C_Major, RepsToAdvance = 5
+
+	// First 2 strums: not enough intervals yet -> no coaching
+	for _, ts := range []int64{1000, 1300} {
+		orch.HandleChordEvent(irregSession, dsp.ChordEvent{
+			DetectedChord: "C_Major",
+			Confidence:    0.95,
+			BassNote:      "C3",
+			TimestampMs:   ts,
+		})
+	}
+	if irregSess.StrumRhythmCoached {
+		t.Errorf("Should not coach rhythm before 3 strums")
+	}
+
+	// 3rd strum at +1200ms (ts=2500): intervals [300, 1200], mean=750, stddev=450, CV=0.60 >= 0.25 -> coaches once!
+	orch.HandleChordEvent(irregSession, dsp.ChordEvent{
+		DetectedChord: "C_Major",
+		Confidence:    0.95,
+		BassNote:      "C3",
+		TimestampMs:   2500,
+	})
+	if irregSess.LastStrumMeanMs != 750 {
+		t.Errorf("Expected mean 750ms, got %.2f", irregSess.LastStrumMeanMs)
+	}
+	if math.Abs(irregSess.LastStrumCV-0.60) > 0.01 {
+		t.Errorf("Expected CV ~0.60, got %.4f", irregSess.LastStrumCV)
+	}
+	if !irregSess.StrumRhythmCoached {
+		t.Errorf("Expected StrumRhythmCoached to be true after 3 uneven strums")
+	}
+	last := updates[len(updates)-1]
+	if !containsStr(last.FeedbackText, "steady") {
+		t.Errorf("Expected rhythm coaching feedback on uneven run, got %q", last.FeedbackText)
+	}
+}
+
 

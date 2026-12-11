@@ -128,6 +128,19 @@ func (s *SQLiteStore) initSchema() error {
 		PRIMARY KEY (student_id, chord_id)
 	);
 	CREATE INDEX IF NOT EXISTS idx_chord_progress_student ON chord_progress(student_id);
+
+	CREATE TABLE IF NOT EXISTS chord_transitions (
+		student_id    TEXT NOT NULL,
+		from_chord    TEXT NOT NULL,
+		to_chord      TEXT NOT NULL,
+		attempt_count INTEGER NOT NULL DEFAULT 0,
+		best_ms       INTEGER NOT NULL DEFAULT 0,
+		avg_ms        REAL NOT NULL DEFAULT 0.0,
+		last_ms       INTEGER NOT NULL DEFAULT 0,
+		updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+		PRIMARY KEY (student_id, from_chord, to_chord)
+	);
+	CREATE INDEX IF NOT EXISTS idx_chord_transitions_student ON chord_transitions(student_id);
 	`
 	_, err := s.db.Exec(schema)
 	return err
@@ -317,6 +330,70 @@ func (s *SQLiteStore) GetChordProgress(studentID, chordID string) (currentStreak
 		return 0, 0, 0, 0, err
 	}
 	return currentStreak, bestStreak, totalStrums, cleanStrums, nil
+}
+
+// SaveTransitionTiming records a chord transition duration (in ms) for a chord pair,
+// updating the per-pair best time and rolling average (exact mean for first 5, then 5-sample EMA).
+func (s *SQLiteStore) SaveTransitionTiming(studentID, fromChord, toChord string, durationMs int64) (bestMs int64, avgMs float64, attempts int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var prevBest int64
+	var prevAvg float64
+	var prevCount int
+	err = s.db.QueryRow(
+		"SELECT best_ms, avg_ms, attempt_count FROM chord_transitions WHERE student_id = ? AND from_chord = ? AND to_chord = ?",
+		studentID, fromChord, toChord,
+	).Scan(&prevBest, &prevAvg, &prevCount)
+
+	if err == sql.ErrNoRows {
+		bestMs = durationMs
+		avgMs = float64(durationMs)
+		attempts = 1
+	} else if err != nil {
+		return 0, 0, 0, err
+	} else {
+		attempts = prevCount + 1
+		bestMs = prevBest
+		if durationMs < bestMs || bestMs == 0 {
+			bestMs = durationMs
+		}
+		window := prevCount
+		if window > 4 {
+			window = 4
+		}
+		avgMs = (prevAvg*float64(window) + float64(durationMs)) / float64(window+1)
+	}
+
+	_, err = s.db.Exec(`
+	INSERT INTO chord_transitions (student_id, from_chord, to_chord, attempt_count, best_ms, avg_ms, last_ms, updated_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+	ON CONFLICT(student_id, from_chord, to_chord) DO UPDATE SET
+		attempt_count = excluded.attempt_count,
+		best_ms = excluded.best_ms,
+		avg_ms = excluded.avg_ms,
+		last_ms = excluded.last_ms,
+		updated_at = CURRENT_TIMESTAMP
+	`, studentID, fromChord, toChord, attempts, bestMs, avgMs, durationMs)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return bestMs, avgMs, attempts, nil
+}
+
+// GetTransitionTiming retrieves saved best time, rolling average, and attempt count for a chord pair.
+func (s *SQLiteStore) GetTransitionTiming(studentID, fromChord, toChord string) (bestMs int64, avgMs float64, attempts int, err error) {
+	err = s.db.QueryRow(
+		"SELECT best_ms, avg_ms, attempt_count FROM chord_transitions WHERE student_id = ? AND from_chord = ? AND to_chord = ?",
+		studentID, fromChord, toChord,
+	).Scan(&bestMs, &avgMs, &attempts)
+	if err == sql.ErrNoRows {
+		return 0, 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return bestMs, avgMs, attempts, nil
 }
 
 // RecordMistake upserts a mistake occurrence for a student, incrementing its count.

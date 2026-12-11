@@ -102,6 +102,29 @@ func TestSQLiteStore(t *testing.T) {
 	if summary.OverallAccuracy != expectedAccuracy {
 		t.Errorf("Expected accuracy %f, got %f", expectedAccuracy, summary.OverallAccuracy)
 	}
+
+	// 5. Test Transition Timing Persistence (best + rolling average)
+	best, avg, attempts, err := store.SaveTransitionTiming(studentID, "E_Minor", "A_Minor", 1400)
+	if err != nil {
+		t.Fatalf("Failed to save transition timing: %v", err)
+	}
+	if best != 1400 || avg != 1400.0 || attempts != 1 {
+		t.Errorf("Unexpected first transition stats: best=%d avg=%f attempts=%d", best, avg, attempts)
+	}
+	best, avg, attempts, err = store.SaveTransitionTiming(studentID, "E_Minor", "A_Minor", 1000)
+	if err != nil {
+		t.Fatalf("Failed to save second transition timing: %v", err)
+	}
+	if best != 1000 || avg != 1200.0 || attempts != 2 {
+		t.Errorf("Unexpected second transition stats: best=%d avg=%f attempts=%d", best, avg, attempts)
+	}
+	gBest, gAvg, gAttempts, err := store.GetTransitionTiming(studentID, "E_Minor", "A_Minor")
+	if err != nil {
+		t.Fatalf("Failed to get transition timing: %v", err)
+	}
+	if gBest != 1000 || gAvg != 1200.0 || gAttempts != 2 {
+		t.Errorf("GetTransitionTiming mismatch: best=%d avg=%f attempts=%d", gBest, gAvg, gAttempts)
+	}
 }
 
 func init() {

@@ -56,6 +56,16 @@ type TuningCalibrationEvent struct {
 	Note  string  `json:"note"`
 }
 
+// TransitionStats holds per-pair chord transition timing metrics.
+type TransitionStats struct {
+	FromChord string  `json:"from_chord"`
+	ToChord   string  `json:"to_chord"`
+	LastMs    int64   `json:"last_ms"`
+	BestMs    int64   `json:"best_ms"`
+	AvgMs     float64 `json:"avg_ms"`
+	Attempts  int     `json:"attempts"`
+}
+
 // UIStateUpdate is sent Go→Browser via DataChannel to drive the fretboard UI.
 type UIStateUpdate struct {
 	Event         string `json:"event"` // "lesson_state_update"
@@ -64,5 +74,6 @@ type UIStateUpdate struct {
 	FeedbackText  string `json:"feedback_text"`
 	// StringStatus is a 6-element slice: "ok" | "muted" | "silent"
 	// Index 0 = low E string, Index 5 = high e string.
-	StringStatus []string `json:"string_status"`
+	StringStatus []string         `json:"string_status"`
+	Transition   *TransitionStats `json:"transition,omitempty"`
 }

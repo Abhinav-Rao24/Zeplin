@@ -5,6 +5,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Abhinav-Rao24/Zeplin/dsp"
 )
 
 // Exercise defines the type of practice currently assigned.
@@ -79,7 +81,11 @@ type LessonSession struct {
 	TotalCorrect  int
 
 	// Transition state: which chord the student should be on next
-	TransitionTurn int // 0 = TargetChord, 1 = SecondChord
+	TransitionTurn       int // 0 = TargetChord, 1 = SecondChord
+	LastCleanChord       string
+	LastCleanTimestampMs int64
+	LastTransition       *dsp.TransitionStats
+	TransitionHistory    map[string]*dsp.TransitionStats
 
 	// Mistake frequency map for personalized coaching
 	MistakeLog map[MistakeType]int
@@ -100,11 +106,12 @@ type LessonSession struct {
 // NewLessonSession creates a session starting at the first curriculum step.
 func NewLessonSession(sessionID, studentName string) *LessonSession {
 	s := &LessonSession{
-		SessionID:    sessionID,
-		StudentName:  studentName,
-		StartedAt:    time.Now(),
-		MistakeLog:   make(map[MistakeType]int),
-		RecentStrums: make([]StrumRecord, 0, 5),
+		SessionID:         sessionID,
+		StudentName:       studentName,
+		StartedAt:         time.Now(),
+		MistakeLog:        make(map[MistakeType]int),
+		RecentStrums:      make([]StrumRecord, 0, 5),
+		TransitionHistory: make(map[string]*dsp.TransitionStats),
 	}
 	s.setStep(0)
 	return s
@@ -119,6 +126,9 @@ func (s *LessonSession) setStep(idx int) {
 	s.CurrentStep = V1Curriculum[idx]
 	s.SuccessStreak = 0
 	s.TransitionTurn = 0
+	s.LastCleanChord = ""
+	s.LastCleanTimestampMs = 0
+	s.LastTransition = nil
 }
 
 // AdvanceStep moves to the next curriculum step. Returns true if advanced,

@@ -21,6 +21,8 @@ type Store interface {
 	GetCurriculumProgress(studentID string) (stepID, streak int, completedSteps []int, err error)
 	SaveChordProgress(studentID, chordID string, currentStreak, bestStreak, totalStrums, cleanStrums int) error
 	GetChordProgress(studentID, chordID string) (currentStreak, bestStreak, totalStrums, cleanStrums int, err error)
+	SaveTransitionTiming(studentID, fromChord, toChord string, durationMs int64) (bestMs int64, avgMs float64, attempts int, err error)
+	GetTransitionTiming(studentID, fromChord, toChord string) (bestMs int64, avgMs float64, attempts int, err error)
 	RecordMistake(studentID, chordName, mistakeType, details string) error
 	SaveSession(rec memory.SessionRecord) error
 }
@@ -367,12 +369,72 @@ func (o *Orchestrator) HandleChordEvent(sessionID string, evt dsp.ChordEvent) {
 
 	// ── Case 1: Correct chord, clean voicing ─────────────────────────────
 	if evt.DetectedChord == target && !evt.Inversion && len(mutedIssues) == 0 {
-		streak := sess.IncrStreak()
 		step := sess.CurrentStep
+		var transitionMeasured *dsp.TransitionStats
+
+		if step.Exercise == ExerciseTransition && evt.TimestampMs > 0 {
+			sess.mu.Lock()
+			prevChord := sess.LastCleanChord
+			prevTs := sess.LastCleanTimestampMs
+			if prevChord != "" && prevChord != target && prevTs > 0 && evt.TimestampMs > prevTs {
+				gapMs := evt.TimestampMs - prevTs
+				key := prevChord + "->" + target
+				st := sess.TransitionHistory[key]
+				if st == nil {
+					st = &dsp.TransitionStats{
+						FromChord: prevChord,
+						ToChord:   target,
+						BestMs:    gapMs,
+						AvgMs:     float64(gapMs),
+						Attempts:  1,
+					}
+					sess.TransitionHistory[key] = st
+				} else {
+					if gapMs < st.BestMs {
+						st.BestMs = gapMs
+					}
+					w := st.Attempts
+					if w > 4 {
+						w = 4
+					}
+					st.AvgMs = (st.AvgMs*float64(w) + float64(gapMs)) / float64(w+1)
+					st.Attempts++
+				}
+				st.LastMs = gapMs
+				cp := *st
+				transitionMeasured = &cp
+				sess.LastTransition = transitionMeasured
+			}
+			sess.LastCleanChord = target
+			sess.LastCleanTimestampMs = evt.TimestampMs
+			sess.mu.Unlock()
+
+			if transitionMeasured != nil && o.store != nil {
+				bestMs, avgMs, attempts, err := o.store.SaveTransitionTiming(
+					sess.SessionID, transitionMeasured.FromChord, transitionMeasured.ToChord, transitionMeasured.LastMs,
+				)
+				if err == nil {
+					transitionMeasured.BestMs = bestMs
+					transitionMeasured.AvgMs = avgMs
+					transitionMeasured.Attempts = attempts
+					sess.mu.Lock()
+					sess.LastTransition = transitionMeasured
+					sess.mu.Unlock()
+				}
+			}
+		}
+
+		streak := sess.IncrStreak()
 
 		if streak >= step.RepsToAdvance {
 			o.onExerciseComplete(sess, evt)
 		} else {
+			if transitionMeasured != nil {
+				msg := formatTransitionCoaching(transitionMeasured, "")
+				o.speak(msg)
+				o.publishState(sess, evt, msg)
+				return
+			}
 			// Sparse positive reinforcement — not every strum, only key moments.
 			if streak == 1 {
 				o.speakCooled("Good. Hold it steady.")
@@ -440,10 +502,19 @@ func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEven
 	step := sess.CurrentStep
 
 	if step.Exercise == ExerciseTransition {
+		sess.mu.Lock()
+		tr := sess.LastTransition
+		sess.mu.Unlock()
+
 		sess.FlipTransition()
 		newTarget := sess.ActiveTarget()
 		if def := ChordByName(newTarget); def != nil {
-			msg := fmt.Sprintf("Good. Now switch to %s.", def.DisplayName)
+			var msg string
+			if tr != nil && tr.ToChord == evt.DetectedChord && tr.LastMs > 0 {
+				msg = formatTransitionCoaching(tr, def.DisplayName)
+			} else {
+				msg = fmt.Sprintf("Good. Now switch to %s.", def.DisplayName)
+			}
 			o.speak(msg)
 			o.publishState(sess, evt, msg)
 		}
@@ -617,12 +688,16 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 		return
 	}
 	activeTarget := sess.ActiveTarget()
+	sess.mu.Lock()
+	tr := sess.LastTransition
+	sess.mu.Unlock()
 	update := dsp.UIStateUpdate{
 		Event:         "lesson_state_update",
 		TargetChord:   activeTarget,
 		CurrentStreak: sess.SuccessStreak,
 		FeedbackText:  feedback,
 		StringStatus:  make([]string, 6),
+		Transition:    tr,
 	}
 	targetDef := ChordByName(activeTarget)
 	for i := 0; i < 6; i++ {
@@ -788,4 +863,22 @@ func isAdvanceIntent(text string) bool {
 		}
 	}
 	return false
+}
+
+// formatTransitionCoaching produces one short spoken line coaching the measured switch time.
+func formatTransitionCoaching(tr *dsp.TransitionStats, nextDisplay string) string {
+	secs := float64(tr.LastMs) / 1000.0
+	var cue string
+	switch {
+	case tr.Attempts > 1 && tr.LastMs <= tr.BestMs:
+		cue = fmt.Sprintf("%.1fs switch, new best!", secs)
+	case tr.LastMs > 2500:
+		cue = fmt.Sprintf("%.1fs switch — move fingers together.", secs)
+	default:
+		cue = fmt.Sprintf("%.1fs switch.", secs)
+	}
+	if nextDisplay != "" {
+		return fmt.Sprintf("%s Now switch to %s.", cue, nextDisplay)
+	}
+	return cue
 }

@@ -212,6 +212,14 @@ func (m *mockStore) GetChordProgress(studentID, chordID string) (int, int, int, 
 	return 0, 0, 0, 0, nil
 }
 
+func (m *mockStore) SaveTransitionTiming(studentID, fromChord, toChord string, durationMs int64) (int64, float64, int, error) {
+	return durationMs, float64(durationMs), 1, nil
+}
+
+func (m *mockStore) GetTransitionTiming(studentID, fromChord, toChord string) (int64, float64, int, error) {
+	return 0, 0, 0, nil
+}
+
 func TestOrchestratorWithSQLiteStore(t *testing.T) {
 	store := &mockStore{}
 	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {})
@@ -545,6 +553,96 @@ func TestAdvanceChordAndIntentOrder(t *testing.T) {
 	reqChord := extractRequestedChord(speech)
 	if reqChord != "G_Major" {
 		t.Fatalf("Expected extractRequestedChord to detect G_Major, got %s", reqChord)
+	}
+}
+
+func TestChordTransitionTimingSyntheticStream(t *testing.T) {
+	tmpDir := t.TempDir()
+	store, err := memory.NewSQLiteStore(tmpDir + "/transition_test.db")
+	if err != nil {
+		t.Fatalf("Failed to create SQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	var updates []dsp.UIStateUpdate
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		updates = append(updates, u)
+	})
+	orch.SetStore(store)
+
+	sessionID := "student-transition-timing"
+	sess := orch.GetOrCreateSession(sessionID)
+	// Step 3 (index 2): Em -> Am transition, RepsToAdvance = 4
+	sess.setStep(2)
+
+	// 4 clean E_Minor strums at t=1000, 1500, 2000, 2500 -> flips to A_Minor
+	for _, ts := range []int64{1000, 1500, 2000, 2500} {
+		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			DetectedChord: "E_Minor",
+			Confidence:    0.95,
+			BassNote:      "E2",
+			TimestampMs:   ts,
+		})
+	}
+	if sess.ActiveTarget() != "A_Minor" {
+		t.Fatalf("Expected target A_Minor after 4 clean Em strums, got %s", sess.ActiveTarget())
+	}
+
+	// Switch 1: E_Minor (2500) -> A_Minor (3900) => gap = 1400ms -> flips to E_Minor
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		DetectedChord: "A_Minor",
+		Confidence:    0.94,
+		BassNote:      "A2",
+		TimestampMs:   3900,
+	})
+	last := updates[len(updates)-1]
+	if last.Transition == nil {
+		t.Fatalf("Expected Transition stats on UIStateUpdate")
+	}
+	if last.Transition.FromChord != "E_Minor" || last.Transition.ToChord != "A_Minor" {
+		t.Errorf("Expected Em->Am, got %s->%s", last.Transition.FromChord, last.Transition.ToChord)
+	}
+	if last.Transition.LastMs != 1400 || last.Transition.BestMs != 1400 || last.Transition.AvgMs != 1400 || last.Transition.Attempts != 1 {
+		t.Errorf("Unexpected first Em->Am stats: %+v", last.Transition)
+	}
+
+	// Switch 2: A_Minor (3900) -> E_Minor (4700) => gap = 800ms -> flips to A_Minor
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		DetectedChord: "E_Minor",
+		Confidence:    0.95,
+		BassNote:      "E2",
+		TimestampMs:   4700,
+	})
+	last = updates[len(updates)-1]
+	if last.Transition == nil || last.Transition.FromChord != "A_Minor" || last.Transition.ToChord != "E_Minor" {
+		t.Fatalf("Expected Am->Em transition, got %+v", last.Transition)
+	}
+	if last.Transition.LastMs != 800 || last.Transition.BestMs != 800 || last.Transition.Attempts != 1 {
+		t.Errorf("Unexpected Am->Em stats: %+v", last.Transition)
+	}
+
+	// Switch 3: E_Minor (4700) -> A_Minor (5700) => gap = 1000ms (new best for Em->Am, avg = (1400+1000)/2 = 1200)
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		DetectedChord: "A_Minor",
+		Confidence:    0.94,
+		BassNote:      "A2",
+		TimestampMs:   5700,
+	})
+	last = updates[len(updates)-1]
+	if last.Transition == nil {
+		t.Fatalf("Expected Transition stats on UIStateUpdate")
+	}
+	if last.Transition.LastMs != 1000 || last.Transition.BestMs != 1000 || last.Transition.AvgMs != 1200 || last.Transition.Attempts != 2 {
+		t.Errorf("Unexpected second Em->Am stats: %+v", last.Transition)
+	}
+
+	// Verify SQLite persistence matches
+	best, avg, attempts, err := store.GetTransitionTiming(sessionID, "E_Minor", "A_Minor")
+	if err != nil {
+		t.Fatalf("GetTransitionTiming error: %v", err)
+	}
+	if best != 1000 || avg != 1200 || attempts != 2 {
+		t.Errorf("SQLite mismatch: best=%d avg=%f attempts=%d", best, avg, attempts)
 	}
 }
 

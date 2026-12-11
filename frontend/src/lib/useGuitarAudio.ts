@@ -232,6 +232,13 @@ export function useGuitarAudio() {
                 agentState: fb ? 'speaking' : 'listening',
               }));
 
+              if (Array.isArray(msg.target_frets) && msg.target_frets.length === 6 && dspNodeRef.current) {
+                dspNodeRef.current.port.postMessage({
+                  type: 'set_target_frets',
+                  frets: msg.target_frets,
+                });
+              }
+
               if (fb) {
                 // Inform AudioWorklet that agent is speaking to raise speaker bleed rejection threshold
                 if (dspNodeRef.current) {

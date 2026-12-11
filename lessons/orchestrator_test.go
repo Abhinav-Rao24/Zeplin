@@ -2,8 +2,10 @@ package lessons
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -129,6 +131,7 @@ func TestSpeechGatingSuppressesChord(t *testing.T) {
 
 	// Trigger chord event while speaking
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.95,
 	})
@@ -145,6 +148,7 @@ func TestSpeechGatingSuppressesChord(t *testing.T) {
 
 	// Trigger chord event when listening
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.95,
 	})
@@ -240,6 +244,7 @@ func TestOrchestratorWithSQLiteStore(t *testing.T) {
 
 	// Mistake records into store
 	orch.HandleChordEvent("student-3", dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major", // Wrong chord
 		Confidence:    0.9,
 	})
@@ -264,6 +269,7 @@ func TestStrumBargeInAndAcousticGuard(t *testing.T) {
 	// Case 1: Low-energy speaker bleed transient (< -28 dBFS) -> must NOT trigger barge-in
 	interruptedSession = ""
 	orch.HandleChordEvent("student-barge-in", dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major",
 		Confidence:    0.85,
 		RmsDBFS:       -34.0, // Speaker bleed level
@@ -275,6 +281,7 @@ func TestStrumBargeInAndAcousticGuard(t *testing.T) {
 	// Case 2: Genuine physical strum (>= -28 dBFS, confidence >= 0.70) -> MUST trigger barge-in
 	interruptedSession = ""
 	orch.HandleChordEvent("student-barge-in", dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major",
 		Confidence:    0.92,
 		RmsDBFS:       -18.5, // Physical guitar pick attack level
@@ -292,6 +299,7 @@ func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 	// Step 1: Default target is E_Minor
 	// Strum 1: Clean E_Minor
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.95,
 		BassNote:      "E2",
@@ -299,13 +307,18 @@ func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 
 	// Strum 2: Low confidence E_Minor (triggers muted B string index 4 detection)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
-		Confidence:    0.72,
-		BassNote:      "E2",
+		Confidence:            0.84,
+		BassNote:              "E2",
+		StringBandEnergy:      []float64{0.18, 0.16, 0.15, 0.14, 0.004, 0.13},
+		StringBuzzRatio:       []float64{0.60, 0.58, 0.57, 0.55, 0.35, 0.51},
+		StringBroadbandEnergy: []float64{0.22, 0.20, 0.20, 0.19, 0.02, 0.17},
 	})
 
 	// Strum 3: Wrong chord (sounded like G_Major)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major",
 		Confidence:    0.88,
 		BassNote:      "G2",
@@ -313,6 +326,7 @@ func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 
 	// Strum 4: Clean E_Minor
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.91,
 		BassNote:      "E2",
@@ -320,6 +334,7 @@ func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 
 	// Strum 5: Inversion (wrong bass A2)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.85,
 		Inversion:     true,
@@ -332,6 +347,7 @@ func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 
 	// Strum 6: Another clean E_Minor -> rolling window should remain capped at 5
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.96,
 		BassNote:      "E2",
@@ -379,9 +395,13 @@ func TestMutedStringPhysicalDiagnosis(t *testing.T) {
 
 	// Strum G Major with muted B string (confidence 0.74 < 0.78 threshold)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major",
-		Confidence:    0.74,
-		BassNote:      "G2",
+		Confidence:            0.81,
+		BassNote:              "G2",
+		StringBandEnergy:      []float64{0.19, 0.15, 0.15, 0.14, 0.006, 0.12},
+		StringBuzzRatio:       []float64{0.60, 0.57, 0.56, 0.54, 0.33, 0.50},
+		StringBroadbandEnergy: []float64{0.23, 0.20, 0.20, 0.18, 0.02, 0.16},
 	})
 
 	if sess.MistakeLog[MistakeMutedString] != 1 {
@@ -422,6 +442,7 @@ func TestChordProgressionAndMultimodalSync(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "E_Minor",
 			Confidence:    0.95,
 			BassNote:      "E2",
@@ -456,6 +477,7 @@ func TestCumulativePracticeSummaryAndRetrospective(t *testing.T) {
 	// 1. Strum 3 clean times on E_Minor (advances to A_Minor)
 	for i := 0; i < 3; i++ {
 		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "E_Minor",
 			Confidence:    0.94,
 			BassNote:      "E2",
@@ -464,6 +486,7 @@ func TestCumulativePracticeSummaryAndRetrospective(t *testing.T) {
 	// 2. Strum 3 clean times on A_Minor (advances to Step 3: Em -> Am transition)
 	for i := 0; i < 3; i++ {
 		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "A_Minor",
 			Confidence:    0.94,
 			BassNote:      "A2",
@@ -471,6 +494,7 @@ func TestCumulativePracticeSummaryAndRetrospective(t *testing.T) {
 	}
 	// 3. Strum 1 clean time on first half of transition (E_Minor)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.94,
 		BassNote:      "E2",
@@ -478,12 +502,14 @@ func TestCumulativePracticeSummaryAndRetrospective(t *testing.T) {
 	// Total clean so far: 7. Now simulate 2 muted strums and 1 wrong chord
 	for i := 0; i < 2; i++ {
 		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "A_Minor",
 			Confidence:    0.73, // Muted string issue
 			BassNote:      "A2",
 		})
 	}
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major", // Wrong chord
 		Confidence:    0.89,
 		BassNote:      "G2",
@@ -582,6 +608,7 @@ func TestChordTransitionTimingSyntheticStream(t *testing.T) {
 	// 4 clean E_Minor strums at t=1000, 1500, 2000, 2500 -> flips to A_Minor
 	for _, ts := range []int64{1000, 1500, 2000, 2500} {
 		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "E_Minor",
 			Confidence:    0.95,
 			BassNote:      "E2",
@@ -594,6 +621,7 @@ func TestChordTransitionTimingSyntheticStream(t *testing.T) {
 
 	// Switch 1: E_Minor (2500) -> A_Minor (3900) => gap = 1400ms -> flips to E_Minor
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "A_Minor",
 		Confidence:    0.94,
 		BassNote:      "A2",
@@ -612,6 +640,7 @@ func TestChordTransitionTimingSyntheticStream(t *testing.T) {
 
 	// Switch 2: A_Minor (3900) -> E_Minor (4700) => gap = 800ms -> flips to A_Minor
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.95,
 		BassNote:      "E2",
@@ -627,6 +656,7 @@ func TestChordTransitionTimingSyntheticStream(t *testing.T) {
 
 	// Switch 3: E_Minor (4700) -> A_Minor (5700) => gap = 1000ms (new best for Em->Am, avg = (1400+1000)/2 = 1200)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "A_Minor",
 		Confidence:    0.94,
 		BassNote:      "A2",
@@ -664,6 +694,7 @@ func TestStrumRegularityRegularAndIrregular(t *testing.T) {
 
 	for _, ts := range []int64{1000, 1500, 2010, 2500} {
 		orch.HandleChordEvent(regSession, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "C_Major",
 			Confidence:    0.95,
 			BassNote:      "C3",
@@ -695,6 +726,7 @@ func TestStrumRegularityRegularAndIrregular(t *testing.T) {
 	// First 2 strums: not enough intervals yet -> no coaching
 	for _, ts := range []int64{1000, 1300} {
 		orch.HandleChordEvent(irregSession, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "C_Major",
 			Confidence:    0.95,
 			BassNote:      "C3",
@@ -707,6 +739,7 @@ func TestStrumRegularityRegularAndIrregular(t *testing.T) {
 
 	// 3rd strum at +1200ms (ts=2500): intervals [300, 1200], mean=750, stddev=450, CV=0.60 >= 0.25 -> coaches once!
 	orch.HandleChordEvent(irregSession, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "C_Major",
 		Confidence:    0.95,
 		BassNote:      "C3",
@@ -762,6 +795,7 @@ func TestAnchorFingerCuesAndCurriculumPairs(t *testing.T) {
 	sess.setStep(1)
 	for _, ts := range []int64{1000, 1500, 2000} {
 		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
 			DetectedChord: "A_Minor",
 			Confidence:    0.95,
 			BassNote:      "A2",
@@ -838,6 +872,7 @@ func TestFastPathUnblockedBy5sSlowLLM(t *testing.T) {
 	// 2. Immediately send chord event on fast path and assert it completes promptly
 	start := time.Now()
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "G_Major",
 		Confidence:    0.91,
 		BassNote:      "G2",
@@ -961,6 +996,7 @@ func TestDegradeWhenTTSAlwaysFailsAndLLMAlwaysFails(t *testing.T) {
 
 	// 1. Trigger TTS coaching line ("Good. Hold it steady.") -> TTS fails -> must appear in UI state
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.95,
 		BassNote:      "E2",
@@ -1006,6 +1042,7 @@ func TestDegradeWhenTTSAlwaysFailsAndLLMAlwaysFails(t *testing.T) {
 
 	// 3. Session must still be alive and evaluate subsequent chords without panicking
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
 		DetectedChord: "E_Minor",
 		Confidence:    0.95,
 		BassNote:      "E2",
@@ -1014,6 +1051,202 @@ func TestDegradeWhenTTSAlwaysFailsAndLLMAlwaysFails(t *testing.T) {
 	sess := orch.GetOrCreateSession(sessionID)
 	if sess.SuccessStreak != 2 {
 		t.Errorf("expected session to remain alive with streak 2, got %d", sess.SuccessStreak)
+	}
+}
+
+func loadFixtureEvents(t *testing.T, path string) []dsp.ChordEvent {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read fixture %s: %v", path, err)
+	}
+	var events []dsp.ChordEvent
+	if err := json.Unmarshal(raw, &events); err != nil {
+		t.Fatalf("failed to unmarshal fixture %s: %v", path, err)
+	}
+	return events
+}
+
+func TestPerStringFixturesCleanMutedBuzz(t *testing.T) {
+	clean := loadFixtureEvents(t, "testdata/clean_strums.json")
+	muted := loadFixtureEvents(t, "testdata/muted_strums.json")
+	buzzing := loadFixtureEvents(t, "testdata/buzzing_strums.json")
+
+	if len(clean) != 10 || len(muted) != 10 || len(buzzing) != 10 {
+		t.Fatalf("expected 10 fixtures each, got clean=%d muted=%d buzzing=%d", len(clean), len(muted), len(buzzing))
+	}
+
+	// 1. Clean strums: zero muted or buzzing flags
+	for _, evt := range clean {
+		def := ChordByName(evt.DetectedChord)
+		m, b := diagnoseStrings(evt, def)
+		if len(m) != 0 || len(b) != 0 {
+			t.Errorf("clean fixture %s (%s) falsely flagged muted=%v buzz=%v", evt.EventID, evt.DetectedChord, m, b)
+		}
+	}
+
+	// 2. Muted strums: exactly 1 muted flag, 0 buzz flags
+	for _, evt := range muted {
+		def := ChordByName(evt.DetectedChord)
+		m, b := diagnoseStrings(evt, def)
+		if len(m) != 1 || len(b) != 0 {
+			t.Errorf("muted fixture %s (%s) expected 1 muted & 0 buzz, got muted=%v buzz=%v", evt.EventID, evt.DetectedChord, m, b)
+		}
+	}
+
+	// 3. Buzzing strums: 0 muted flags, exactly 1 buzz flag
+	for _, evt := range buzzing {
+		def := ChordByName(evt.DetectedChord)
+		m, b := diagnoseStrings(evt, def)
+		if len(m) != 0 || len(b) != 1 {
+			t.Errorf("buzz fixture %s (%s) expected 0 muted & 1 buzz, got muted=%v buzz=%v", evt.EventID, evt.DetectedChord, m, b)
+		}
+	}
+
+	// 4. Weak evidence: emit NO flags
+	weak := clean[0]
+	weak.Confidence = 0.45
+	weak.StringBandEnergy = []float64{0.001, 0.001, 0.001, 0.001, 0.001, 0.001}
+	m, b := diagnoseStrings(weak, ChordByName("E_Minor"))
+	if len(m) != 0 || len(b) != 0 {
+		t.Errorf("weak evidence should emit no flags, got muted=%v buzz=%v", m, b)
+	}
+}
+
+func TestRejectsOldChordEventVersionAndGuardsTransitionGap(t *testing.T) {
+	var updates []dsp.UIStateUpdate
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		updates = append(updates, u)
+	})
+	defer orch.Close()
+
+	sessionID := "student-version-guard"
+	sess := orch.GetOrCreateSession(sessionID)
+
+	// Old tab sending version 0 / version 1 without per-string fields must be rejected
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       1,
+		DetectedChord: "E_Minor",
+		Confidence:    0.95,
+	})
+	if len(updates) != 0 || sess.TotalStrums != 0 || sess.MistakeLog[MistakeMutedString] != 0 {
+		t.Fatalf("expected v1 event to be rejected completely, got updates=%d strums=%d", len(updates), sess.TotalStrums)
+	}
+
+	// Transition gap guards + StartSession clock reset
+	sess.setStep(2) // Em -> Am transition
+	for _, ts := range []int64{1000, 1500, 2000, 2500} {
+		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:       dsp.ChordEventVersion,
+			DetectedChord: "E_Minor",
+			Confidence:    0.95,
+			OnsetMs:       ts,
+		})
+	}
+	// Simulate reconnect: StartSession resets audio-clock timestamps so a restarted clock (onset=500 < 2500)
+	// does NOT produce a negative gap, and a >30s gap is dropped.
+	orch.StartSession(sessionID)
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
+		DetectedChord: "A_Minor",
+		Confidence:    0.95,
+		OnsetMs:       500,
+	})
+	if sess.LastTransition != nil {
+		t.Errorf("expected no transition recorded after StartSession clock reset, got %+v", sess.LastTransition)
+	}
+}
+
+type recordingTTSRunner struct {
+	mu     sync.Mutex
+	spoken []string
+}
+
+func (r *recordingTTSRunner) Speak(text string) error {
+	r.mu.Lock()
+	r.spoken = append(r.spoken, text)
+	r.mu.Unlock()
+	return nil
+}
+
+func TestAttemptCoachingGuards(t *testing.T) {
+	orch := NewOrchestrator(nil, nil, nil)
+	defer orch.Close()
+	rec := &recordingTTSRunner{}
+	orch.SetTTSRunner(rec)
+
+	sessionID := "student-coaching-guard"
+	// Send 3 identical muted-B strums in one attempt -> should only speak ONCE
+	for i := 0; i < 3; i++ {
+		orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+			Version:               dsp.ChordEventVersion,
+			DetectedChord:         "E_Minor",
+			Confidence:            0.84,
+			BassNote:              "E2",
+			OnsetMs:               int64(1000 + i*500),
+			StringBandEnergy:      []float64{0.18, 0.16, 0.15, 0.14, 0.004, 0.13},
+			StringBuzzRatio:       []float64{0.60, 0.58, 0.57, 0.55, 0.35, 0.51},
+			StringBroadbandEnergy: []float64{0.22, 0.20, 0.20, 0.19, 0.02, 0.17},
+		})
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	rec.mu.Lock()
+	count := len(rec.spoken)
+	rec.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected muted coaching to speak once per attempt, spoke %d times", count)
+	}
+}
+
+func TestDroppedTTSPublishesToUI(t *testing.T) {
+	var mu sync.Mutex
+	var updates []dsp.UIStateUpdate
+
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		mu.Lock()
+		updates = append(updates, u)
+		mu.Unlock()
+	})
+	defer orch.Close()
+
+	ttsMock := &blockingTTSRunner{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	orch.SetTTSRunner(ttsMock)
+
+	// Block ttsLoop on line-0
+	orch.speakFor("student-tts-drop", "line-0")
+	select {
+	case <-ttsMock.started:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("ttsLoop did not start")
+	}
+
+	// Queue line-1, then replace it with line-2 -> line-1 is dropped and must publish to UI
+	orch.speakFor("student-tts-drop", "line-1")
+	orch.speakFor("student-tts-drop", "line-2")
+
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var sawDropped bool
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, u := range updates {
+			if u.FeedbackText == "line-1" {
+				sawDropped = true
+				break
+			}
+		}
+		mu.Unlock()
+		if sawDropped {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(ttsMock.release)
+	if !sawDropped {
+		t.Fatalf("expected dropped TTS line-1 to be published to UI")
 	}
 }
 

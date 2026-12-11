@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "postbuild": "node -e \"const fs = require('fs'); fs.rmSync('../client/worklet', { recursive: true, force: true }); fs.cpSync('out/worklet', '../client/worklet', { recursive: true });\"",
+    "postbuild": "node -e \"const fs = require('fs'); fs.rmSync('../client/_next', { recursive: true, force: true }); fs.rmSync('../client/worklet', { recursive: true, force: true }); fs.cpSync('out', '../client', { recursive: true });\"",
     "start": "next start",
     "lint": "next lint"
   },

@@ -268,6 +268,79 @@ function computeChroma(mag, tuningOffsetCents) {
   return chroma;
 }
 
+const CHORD_EVENT_VERSION = 2;
+const OPEN_STRING_FREQS = [82.41, 110.00, 146.83, 196.00, 246.94, 329.63]; // low E2 -> high e4
+
+// ─── Per-String Raw Spectral Measurements ──────────────────────────────────
+// Computes normalized fundamental band energy, harmonic-to-broadband buzz ratio,
+// and broadband energy per string at open_freq * 2^(fret/12).
+// Emits raw measurements only — no verdicts, no chord library.
+function computePerStringMetrics(mag, targetFrets, tuningOffsetCents) {
+  const binHz = SAMPLE_RATE / FFT_SIZE;
+  const minTotalBin = Math.ceil(70 / binHz);
+  const maxTotalBin = Math.min(mag.length - 1, Math.floor(4000 / binHz));
+
+  let totalEnergy = 0;
+  for (let i = minTotalBin; i <= maxTotalBin; i++) {
+    totalEnergy += mag[i] * mag[i];
+  }
+  const denomTotal = totalEnergy + 1e-12;
+
+  const bandEnergies = new Array(6).fill(0);
+  const buzzRatios = new Array(6).fill(0);
+  const broadbandEnergies = new Array(6).fill(0);
+
+  const tuningFactor = Math.pow(2, (tuningOffsetCents || 0) / 1200);
+
+  for (let s = 0; s < 6; s++) {
+    const fret = targetFrets && targetFrets.length === 6 ? targetFrets[s] : 0;
+    if (fret < 0) {
+      continue; // unplayed/muted string in current shape
+    }
+    const f0 = OPEN_STRING_FREQS[s] * Math.pow(2, fret / 12) * tuningFactor;
+
+    // 1. Fundamental band energy around f0 (±6% or at least ±1 bin)
+    const centerBin = Math.round(f0 / binHz);
+    const halfSpan = Math.max(1, Math.round((f0 * 0.06) / binHz));
+    const loF0 = Math.max(1, centerBin - halfSpan);
+    const hiF0 = Math.min(mag.length - 1, centerBin + halfSpan);
+    let fundEnergy = 0;
+    for (let i = loF0; i <= hiF0; i++) {
+      fundEnergy += mag[i] * mag[i];
+    }
+
+    // 2. Broadband energy in [0.85*f0 .. min(4.5*f0, 4000Hz)] and harmonic energy in h=1..4
+    const bbLo = Math.max(1, Math.floor((f0 * 0.85) / binHz));
+    const bbHi = Math.min(maxTotalBin, Math.ceil((f0 * 4.5) / binHz));
+    let broadbandEnergy = 0;
+    for (let i = bbLo; i <= bbHi; i++) {
+      broadbandEnergy += mag[i] * mag[i];
+    }
+
+    let harmonicEnergy = 0;
+    for (let h = 1; h <= 4; h++) {
+      const fh = f0 * h;
+      if (fh > 4000) break;
+      const hCenter = Math.round(fh / binHz);
+      const hSpan = Math.max(1, Math.round((fh * 0.05) / binHz));
+      const hLo = Math.max(bbLo, hCenter - hSpan);
+      const hHi = Math.min(bbHi, hCenter + hSpan);
+      for (let i = hLo; i <= hHi; i++) {
+        harmonicEnergy += mag[i] * mag[i];
+      }
+    }
+    if (harmonicEnergy > broadbandEnergy) {
+      harmonicEnergy = broadbandEnergy;
+    }
+
+    bandEnergies[s] = Math.round((fundEnergy / denomTotal) * 10000) / 10000;
+    buzzRatios[s] = Math.round((harmonicEnergy / (broadbandEnergy + 1e-12)) * 10000) / 10000;
+    broadbandEnergies[s] = Math.round((broadbandEnergy / denomTotal) * 10000) / 10000;
+  }
+
+  return { bandEnergies, buzzRatios, broadbandEnergies };
+}
+
 // ─── Chord Template Matcher ───────────────────────────────────────────────
 function matchChord(chroma) {
   let bestName = 'Unknown', bestScore = -1;
@@ -294,14 +367,17 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     this._fluxHistory   = [];          // rolling flux values for adaptive threshold
     this._onsetPending  = false;
     this._samplesAfterOnset = 0;
+    this._lastOnsetMs   = 0;
+    this._eventSeq      = 0;
 
     // Debounce: ignore chord events within 300ms of the last one
     this._samplesSinceLastChord = DEBOUNCE_SAMPLES; // start allowing
     this._samplesSincePeriodicCheck = 0;
 
-    // Tuning calibration
+    // Tuning calibration & target shape frets (updated from Go/UI, no chord library here)
     this._tuningOffsetCents = 0;
     this._isCalibrating     = false;
+    this._targetFrets       = [0, 0, 0, 0, 0, 0];
 
     // Agent state awareness (Speaker bleed prevention)
     this._isAgentSpeaking   = false;
@@ -315,6 +391,11 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
           break;
         case 'set_tuning_offset':
           this._tuningOffsetCents = msg.offsetCents || 0;
+          break;
+        case 'set_target_frets':
+          if (Array.isArray(msg.frets) && msg.frets.length === 6) {
+            this._targetFrets = msg.frets;
+          }
           break;
         case 'set_rms_threshold':
           RMS_THRESHOLD_DBFS = msg.value;
@@ -378,6 +459,7 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
         if (flux > threshold) {
           this._onsetPending      = true;
           this._samplesAfterOnset = 0;
+          this._lastOnsetMs       = Math.round(currentTime * 1000);
         }
       }
     }
@@ -391,7 +473,7 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
         // Re-extract window at the guard-elapsed point for a clean analysis
         const analysisWin = this._extractWindow(FFT_SIZE);
         const analysisMag = magnitudeSpectrum(analysisWin);
-        this._runAnalysis(analysisWin, analysisMag);
+        this._runAnalysis(analysisWin, analysisMag, this._lastOnsetMs);
       }
     } else if (this._samplesSincePeriodicCheck >= Math.round(0.150 * SAMPLE_RATE)) {
       // ── Continuous Periodic Evaluation (150ms cadence) ──────────────────
@@ -399,7 +481,7 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
       // even when there is no sharp percussive pick transient.
       this._samplesSincePeriodicCheck = 0;
       if (this._samplesSinceLastChord >= DEBOUNCE_SAMPLES) {
-        this._runAnalysis(win, mag);
+        this._runAnalysis(win, mag, Math.round(currentTime * 1000));
       }
     }
 
@@ -417,7 +499,7 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     return win;
   }
 
-  _runAnalysis(win, mag) {
+  _runAnalysis(win, mag, onsetMs) {
     // Debounce: skip if a chord event fired too recently
     if (this._samplesSinceLastChord < DEBOUNCE_SAMPLES) return;
 
@@ -471,19 +553,32 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
 
     // ── Emit Chord Event ──────────────────────────────────────────────────
     this._samplesSinceLastChord = 0;
+    this._eventSeq++;
+
+    const { bandEnergies, buzzRatios, broadbandEnergies } = computePerStringMetrics(
+      mag,
+      this._targetFrets,
+      this._tuningOffsetCents
+    );
 
     this.port.postMessage({
-      event:                'chord_detected',
-      timestamp_ms:         Math.round(currentTime * 1000),
-      detected_chord:       chord,
-      bass_note:            bassNote,
-      bass_hz:              Math.round(bassHz * 10) / 10,
-      confidence:           Math.round(confidence * 1000) / 1000,
-      inversion:            isInversion,
-      tuning_offset_cents:  Math.round(this._tuningOffsetCents * 10) / 10,
-      rms_dbfs:             Math.round(dbfs * 10) / 10,
-      spectral_centroid_hz: Math.round(centroid),
-      harmonic_ratio:       Math.round(harmRatio * 100) / 100,
+      version:                 CHORD_EVENT_VERSION,
+      event_id:                `evt_${this._eventSeq}`,
+      event:                   'chord_detected',
+      onset_ms:                onsetMs > 0 ? onsetMs : Math.round(currentTime * 1000),
+      timestamp_ms:            Math.round(currentTime * 1000),
+      detected_chord:          chord,
+      bass_note:               bassNote,
+      bass_hz:                 Math.round(bassHz * 10) / 10,
+      confidence:              Math.round(confidence * 1000) / 1000,
+      inversion:               isInversion,
+      tuning_offset_cents:     Math.round(this._tuningOffsetCents * 10) / 10,
+      rms_dbfs:                Math.round(dbfs * 10) / 10,
+      spectral_centroid_hz:    Math.round(centroid),
+      harmonic_ratio:          Math.round(harmRatio * 100) / 100,
+      string_band_energy:      bandEnergies,
+      string_buzz_ratio:       buzzRatios,
+      string_broadband_energy: broadbandEnergies,
     });
   }
 }

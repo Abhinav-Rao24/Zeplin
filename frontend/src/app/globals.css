@@ -2,29 +2,58 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
-  --background: #F6F5EE;
-  --foreground: #1A231F;
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body, #__next {
+  height: 100%;
+  overflow: hidden;
 }
 
 body {
-  color: var(--foreground);
-  background: var(--background);
-  min-height: 100vh;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  background: #080b0f;
+  color: #fff;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
-@keyframes pulse-subtle {
-  0%, 100% { transform: scale(1); opacity: 1; }
-  50% { transform: scale(1.08); opacity: 0.85; }
-}
-
+/* Speaking wave bars */
 @keyframes wave {
-  0%, 100% { height: 8px; }
-  50% { height: 24px; }
+  0%, 100% { transform: scaleY(0.3); }
+  50%       { transform: scaleY(1); }
 }
+.wave-bar {
+  animation: wave 0.9s ease-in-out infinite;
+  transform-origin: bottom;
+}
+.wave-bar:nth-child(1) { animation-delay: 0s; }
+.wave-bar:nth-child(2) { animation-delay: 0.13s; }
+.wave-bar:nth-child(3) { animation-delay: 0.26s; }
+.wave-bar:nth-child(4) { animation-delay: 0.39s; }
+.wave-bar:nth-child(5) { animation-delay: 0.26s; }
+.wave-bar:nth-child(6) { animation-delay: 0.13s; }
+.wave-bar:nth-child(7) { animation-delay: 0s; }
 
-.animate-mic-pulse {
-  animation: pulse-subtle 2s infinite ease-in-out;
+/* Listening pulse ring */
+@keyframes ring-out {
+  0%   { transform: scale(1);    opacity: 0.6; }
+  100% { transform: scale(1.75); opacity: 0; }
 }
+.mic-ring { animation: ring-out 2s ease-out infinite; }
+
+/* Dot blink for listening idle state */
+@keyframes dot-pulse {
+  0%, 100% { opacity: 0.15; }
+  50%       { opacity: 0.7; }
+}
+.ldot { animation: dot-pulse 1.8s ease-in-out infinite; }
+.ldot:nth-child(1)  { animation-delay: 0s; }
+.ldot:nth-child(2)  { animation-delay: 0.15s; }
+.ldot:nth-child(3)  { animation-delay: 0.30s; }
+.ldot:nth-child(4)  { animation-delay: 0.45s; }
+.ldot:nth-child(5)  { animation-delay: 0.60s; }
+.ldot:nth-child(6)  { animation-delay: 0.75s; }
+.ldot:nth-child(7)  { animation-delay: 0.90s; }
+.ldot:nth-child(8)  { animation-delay: 1.05s; }
+.ldot:nth-child(9)  { animation-delay: 1.20s; }
+.ldot:nth-child(10) { animation-delay: 1.35s; }
+.ldot:nth-child(11) { animation-delay: 1.50s; }

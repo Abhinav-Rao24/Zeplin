@@ -101,16 +101,12 @@ type Orchestrator struct {
 	mu       sync.Mutex
 	sessions map[string]*LessonSession // keyed by participant identity
 
-	// Feedback debounce: avoids repeating the same line on every strum
-	lastFeedbackAt   time.Time
-	lastFeedbackText string
-	feedbackCooldown time.Duration
-
 	// Dedicated fast/slow/TTS queues and lifecycle
 	fastCh             chan fastTask
 	slowCh             chan llmTask
 	ttsQueue           *dsp.DropOldestQueue[ttsItem]
 	lastSessionID      string
+	uiSeq              atomic.Uint64
 	llmTimeout         time.Duration
 	droppedLateReplies atomic.Int64
 	ctx                context.Context
@@ -156,19 +152,18 @@ func NewOrchestrator(b *brain.Brain, t *tts.DeepgramStreamTTS, pub FeedbackPubli
 		ttsRunner = t
 	}
 	o := &Orchestrator{
-		brain:            b,
-		brainRunner:      runner,
-		tts:              t,
-		ttsRunner:        ttsRunner,
-		publisher:        pub,
-		sessions:         make(map[string]*LessonSession),
-		feedbackCooldown: 1500 * time.Millisecond,
-		fastCh:           make(chan fastTask, 64),
-		slowCh:           make(chan llmTask, 16),
-		ttsQueue:         dsp.NewDropOldestQueue[ttsItem](1),
-		llmTimeout:       8 * time.Second,
-		ctx:              ctx,
-		cancel:           cancel,
+		brain:       b,
+		brainRunner: runner,
+		tts:         t,
+		ttsRunner:   ttsRunner,
+		publisher:   pub,
+		sessions:    make(map[string]*LessonSession),
+		fastCh:      make(chan fastTask, 64),
+		slowCh:      make(chan llmTask, 16),
+		ttsQueue:    dsp.NewDropOldestQueue[ttsItem](1),
+		llmTimeout:  8 * time.Second,
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 	go o.fastPathLoop()
 	go o.slowPathLoop()
@@ -401,6 +396,16 @@ func (o *Orchestrator) GetOrCreateSession(sessionID string) *LessonSession {
 func (o *Orchestrator) StartSession(sessionID string) {
 	sess := o.GetOrCreateSession(sessionID)
 
+	sess.mu.Lock()
+	// Reset audio-clock-derived timestamps on session start/reconnect so a
+	// restarted browser audio clock never produces a negative or stale gap.
+	sess.LastCleanChord = ""
+	sess.LastCleanTimestampMs = 0
+	sess.LastTransition = nil
+	sess.ResetStrumHold()
+	sess.ResetAttemptCoaching()
+	sess.mu.Unlock()
+
 	o.mu.Lock()
 	if !sess.lastGreetingAt.IsZero() && time.Since(sess.lastGreetingAt) < 3*time.Second {
 		o.mu.Unlock()
@@ -602,6 +607,12 @@ func (o *Orchestrator) HandleChordEvent(sessionID string, evt dsp.ChordEvent) {
 }
 
 func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent) {
+	if evt.Version != dsp.ChordEventVersion {
+		log.Printf("[Orchestrator] Rejecting ChordEvent %q with unsupported version %d (want %d)",
+			evt.EventID, evt.Version, dsp.ChordEventVersion)
+		return
+	}
+
 	o.mu.Lock()
 	o.lastSessionID = sessionID
 	o.mu.Unlock()
@@ -617,19 +628,23 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 
 	target := sess.ActiveTarget()
 	targetDef := ChordByName(target)
+	onsetMs := eventOnsetMs(evt)
 
-	log.Printf("[Orchestrator] Chord: detected=%q target=%q bass=%s conf=%.2f inv=%v",
-		evt.DetectedChord, target, evt.BassNote, evt.Confidence, evt.Inversion)
+	log.Printf("[Orchestrator] Chord: detected=%q target=%q bass=%s conf=%.2f inv=%v onset=%dms",
+		evt.DetectedChord, target, evt.BassNote, evt.Confidence, evt.Inversion, onsetMs)
 
-	mutedIssues := findMutedIssues(evt, targetDef)
+	mutedIssues, buzzIssues := diagnoseStrings(evt, targetDef)
 
 	// ── Telemetry Recording (Milestone 3) ─────────────────────────────────
 	// Always record detected strum telemetry so recent strums are tracked accurately
-	var mutedNames []string
+	var issueNames []string
 	for _, idx := range mutedIssues {
-		mutedNames = append(mutedNames, stringIndexToName(idx))
+		issueNames = append(issueNames, stringIndexToName(idx))
 	}
-	isClean := (evt.DetectedChord == target && !evt.Inversion && len(mutedIssues) == 0)
+	for _, idx := range buzzIssues {
+		issueNames = append(issueNames, stringIndexToName(idx)+" (buzz)")
+	}
+	isClean := (evt.DetectedChord == target && !evt.Inversion && len(mutedIssues) == 0 && len(buzzIssues) == 0)
 	sess.RecordStrum(StrumRecord{
 		Timestamp:     time.Now(),
 		DetectedChord: evt.DetectedChord,
@@ -637,7 +652,7 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 		Confidence:    evt.Confidence,
 		Inversion:     evt.Inversion,
 		BassNote:      evt.BassNote,
-		MutedStrings:  mutedNames,
+		MutedStrings:  issueNames,
 		IsCorrect:     isClean,
 	})
 
@@ -663,16 +678,17 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	}
 
 	// ── Case 1: Correct chord, clean voicing ─────────────────────────────
-	if evt.DetectedChord == target && !evt.Inversion && len(mutedIssues) == 0 {
+	if isClean {
 		step := sess.CurrentStep
 		var transitionMeasured *dsp.TransitionStats
 
-		if step.Exercise == ExerciseTransition && evt.TimestampMs > 0 {
+		if step.Exercise == ExerciseTransition && onsetMs > 0 {
+			const maxTransitionGapMs = 30000
 			sess.mu.Lock()
 			prevChord := sess.LastCleanChord
 			prevTs := sess.LastCleanTimestampMs
-			if prevChord != "" && prevChord != target && prevTs > 0 && evt.TimestampMs > prevTs {
-				gapMs := evt.TimestampMs - prevTs
+			if prevChord != "" && prevChord != target && prevTs > 0 && onsetMs > prevTs && (onsetMs-prevTs) <= maxTransitionGapMs {
+				gapMs := onsetMs - prevTs
 				key := prevChord + "->" + target
 				st := sess.TransitionHistory[key]
 				if st == nil {
@@ -701,7 +717,7 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 				sess.LastTransition = transitionMeasured
 			}
 			sess.LastCleanChord = target
-			sess.LastCleanTimestampMs = evt.TimestampMs
+			sess.LastCleanTimestampMs = onsetMs
 			sess.mu.Unlock()
 
 			if transitionMeasured != nil && o.store != nil {
@@ -719,38 +735,38 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 			}
 		}
 
-		_, strumCV, enoughForRhythm := sess.RecordStrumOnset(evt.TimestampMs)
+		_, strumCV, enoughForRhythm := sess.RecordStrumOnset(onsetMs)
 		streak := sess.IncrStreak()
+
+		// Clear error-path coaching flags after a clean strum
+		sess.mu.Lock()
+		sess.CoachedInversion = false
+		sess.CoachedMutedOrBuzz = false
+		sess.CoachedWrongChord = false
+		sess.mu.Unlock()
 
 		if streak >= step.RepsToAdvance {
 			o.onExerciseComplete(sess, evt)
 		} else {
 			if transitionMeasured != nil {
 				msg := formatTransitionCoaching(transitionMeasured, "")
-				o.speak(msg)
+				o.speakAttemptOnce(sess, &sess.CoachedTransition, sessionID, msg)
 				o.publishState(sess, evt, msg)
 				return
 			}
 			// Coach strum regularity only after 3+ strums that are clearly uneven (CV >= 0.25)
 			if enoughForRhythm && strumCV >= 0.25 {
-				sess.mu.Lock()
-				alreadyCoached := sess.StrumRhythmCoached
-				if !alreadyCoached {
-					sess.StrumRhythmCoached = true
-				}
-				sess.mu.Unlock()
-				if !alreadyCoached {
-					msg := "Keep your strums steady — try counting an even beat."
-					o.speakCooled(msg)
+				msg := "Keep your strums steady — try counting an even beat."
+				if o.speakAttemptOnce(sess, &sess.StrumRhythmCoached, sessionID, msg) {
 					o.publishState(sess, evt, msg)
 					return
 				}
 			}
 			// Sparse positive reinforcement — not every strum, only key moments.
 			if streak == 1 {
-				o.speakCooled("Good. Hold it steady.")
+				o.speakAttemptOnce(sess, &sess.CoachedHoldStart, sessionID, "Good. Hold it steady.")
 			} else if streak == step.RepsToAdvance-1 {
-				o.speakCooled("One more.")
+				o.speakAttemptOnce(sess, &sess.CoachedOneMore, sessionID, "One more.")
 			}
 			o.publishState(sess, evt, "")
 		}
@@ -765,21 +781,28 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 		}
 		sess.ResetStreak()
 		msg := fmt.Sprintf("Watch your %s string — it's ringing out. Mute it.", evt.BassNote)
-		o.speak(msg)
+		o.speakAttemptOnce(sess, &sess.CoachedInversion, sessionID, msg)
 		o.publishState(sess, evt, msg)
 		return
 	}
 
-	// ── Case 3: Correct chord name, but one string muted/buzzing ─────────
-	if evt.DetectedChord == target && len(mutedIssues) > 0 {
+	// ── Case 3: Correct chord name, but one string muted or buzzing ─────
+	if evt.DetectedChord == target && (len(mutedIssues) > 0 || len(buzzIssues) > 0) {
 		sess.RecordMistake(MistakeMutedString)
+		var problemIdx int
+		var msg string
+		if len(mutedIssues) > 0 {
+			problemIdx = mutedIssues[0]
+			msg = fmt.Sprintf("Your %s string is muted. Arch your fretting finger.", stringIndexToName(problemIdx))
+		} else {
+			problemIdx = buzzIssues[0]
+			msg = fmt.Sprintf("Your %s string is buzzing. Press right behind the fret wire.", stringIndexToName(problemIdx))
+		}
 		if o.store != nil {
-			_ = o.store.RecordMistake(sess.SessionID, target, string(MistakeMutedString), stringIndexToName(mutedIssues[0]))
+			_ = o.store.RecordMistake(sess.SessionID, target, string(MistakeMutedString), stringIndexToName(problemIdx))
 		}
 		sess.ResetStreak()
-		stringName := stringIndexToName(mutedIssues[0])
-		msg := fmt.Sprintf("Your %s string is muted. Arch your fretting finger.", stringName)
-		o.speak(msg)
+		o.speakAttemptOnce(sess, &sess.CoachedMutedOrBuzz, sessionID, msg)
 		o.publishState(sess, evt, msg)
 		return
 	}
@@ -804,7 +827,7 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	default:
 		msg = fmt.Sprintf("That sounded like %s. Aim for %s.", detectedDisplay, targetDisplay)
 	}
-	o.speak(msg)
+	o.speakAttemptOnce(sess, &sess.CoachedWrongChord, sessionID, msg)
 	o.publishState(sess, evt, msg)
 }
 
@@ -1048,23 +1071,38 @@ func (o *Orchestrator) speakFor(sessionID, text string) {
 	if !hasRunner {
 		return
 	}
-	if o.ttsQueue.Push(ttsItem{sessionID: sessionID, text: text}) {
-		log.Printf("[TTS] Dropped stale queued utterance in favor of newer line: %q", text)
+	if dropped, wasDropped := o.ttsQueue.PushReturningDropped(ttsItem{sessionID: sessionID, text: text}); wasDropped {
+		log.Printf("[TTS] Dropped stale queued utterance (%q); publishing to UI", dropped.text)
+		o.publishFallbackAsync(dropped.sessionID, dropped.text)
 	}
 }
 
-// speakCooled emits speech only if the feedback text differs from the last
-// utterance, or the cooldown period has elapsed.
-func (o *Orchestrator) speakCooled(text string) {
-	o.mu.Lock()
-	if text == o.lastFeedbackText && time.Since(o.lastFeedbackAt) < o.feedbackCooldown {
-		o.mu.Unlock()
-		return
+// speakAttemptOnce speaks text at most once per attempt (until flag is reset on
+// FlipTransition, AdvanceStep, or clean strum).
+func (o *Orchestrator) speakAttemptOnce(sess *LessonSession, flag *bool, sessionID, text string) bool {
+	sess.mu.Lock()
+	if *flag {
+		sess.mu.Unlock()
+		return false
 	}
-	o.lastFeedbackText = text
-	o.lastFeedbackAt = time.Now()
-	o.mu.Unlock()
-	o.speak(text)
+	*flag = true
+	sess.mu.Unlock()
+	o.speakFor(sessionID, text)
+	return true
+}
+
+func (o *Orchestrator) publishFallbackAsync(sessionID, text string) {
+	if sessionID == "" {
+		sessionID = "student-1"
+	}
+	select {
+	case o.fastCh <- fastTask{
+		kind:      fastFallbackFeedback,
+		sessionID: sessionID,
+		feedback:  text,
+	}:
+	default:
+	}
 }
 
 // PublishFeedback pushes conversational text or tip to the UI.
@@ -1086,16 +1124,24 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 	if step.Exercise == ExerciseTransition {
 		anchors = DeriveAnchorFrets(step.TargetChord, step.SecondChord)
 	}
+	targetDef := ChordByName(activeTarget)
+	var targetFrets []int
+	if targetDef != nil {
+		targetFrets = append([]int(nil), targetDef.OpenStringFingering...)
+	}
+	seq := o.uiSeq.Add(1)
 	update := dsp.UIStateUpdate{
+		Version:       dsp.ChordEventVersion,
+		EventID:       fmt.Sprintf("ui_%d", seq),
 		Event:         "lesson_state_update",
 		TargetChord:   activeTarget,
+		TargetFrets:   targetFrets,
 		CurrentStreak: sess.SuccessStreak,
 		FeedbackText:  feedback,
 		StringStatus:  make([]string, 6),
 		Transition:    tr,
 		AnchorFingers: anchors,
 	}
-	targetDef := ChordByName(activeTarget)
 	for i := 0; i < 6; i++ {
 		if targetDef != nil && containsInt(targetDef.MutedStrings, i) {
 			update.StringStatus[i] = "muted"
@@ -1103,9 +1149,15 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 			update.StringStatus[i] = "ok"
 		}
 	}
-	for _, mutedIdx := range findMutedIssues(evt, targetDef) {
+	mutedIssues, buzzIssues := diagnoseStrings(evt, targetDef)
+	for _, mutedIdx := range mutedIssues {
 		if mutedIdx >= 0 && mutedIdx < 6 {
 			update.StringStatus[mutedIdx] = "muted"
+		}
+	}
+	for _, buzzIdx := range buzzIssues {
+		if buzzIdx >= 0 && buzzIdx < 6 {
+			update.StringStatus[buzzIdx] = "buzz"
 		}
 	}
 	o.publisher(update)
@@ -1120,17 +1172,78 @@ func containsInt(slice []int, val int) bool {
 	return false
 }
 
-// findMutedIssues heuristically identifies muted string problems.
-// A chord matched correctly but with confidence < 0.78 suggests that at
-// least one string is muted or buzzing, reducing harmonic completeness.
-func findMutedIssues(evt dsp.ChordEvent, def *ChordDef) []int {
-	if def == nil || evt.DetectedChord == "" {
-		return nil
+func eventOnsetMs(evt dsp.ChordEvent) int64 {
+	if evt.OnsetMs > 0 {
+		return evt.OnsetMs
 	}
-	if evt.Confidence < 0.78 {
-		return []int{4} // B string (index 4) is the most common culprit for beginners
+	return evt.TimestampMs
+}
+
+// Per-string diagnostic thresholds (documented for real-guitar calibration):
+const (
+	// MinChordConfidenceForStringDiag suppresses per-string flags when the overall
+	// chord match is weak, preventing false flags on noisy/uncertain frames.
+	MinChordConfidenceForStringDiag = 0.55
+	// MinActiveStringEnergy requires at least one expected string to carry meaningful
+	// fundamental energy before judging any other string as muted.
+	MinActiveStringEnergy = 0.01
+	// MutedRelativeEnergyRatio flags a string as muted when its fundamental band energy
+	// is below this fraction of the strongest active string in the chord.
+	MutedRelativeEnergyRatio = 0.12
+	// MutedAbsEnergyThreshold also requires absolute normalized band energy to be low
+	// so loud strings in balanced chords are never falsely marked muted.
+	MutedAbsEnergyThreshold = 0.015
+	// BuzzHarmonicRatioThreshold flags fret buzz when harmonic-to-broadband energy ratio
+	// drops below this value (excessive inharmonic rattle between harmonics).
+	BuzzHarmonicRatioThreshold = 0.25
+	// BuzzBroadbandThreshold requires broadband energy in the string's band to exceed
+	// this floor before flagging buzz (quiet strings with weak evidence emit no flag).
+	BuzzBroadbandThreshold = 0.08
+)
+
+// diagnoseStrings evaluates per-string raw spectral measurements against the target
+// chord fingering. If evidence is weak or missing, it emits no flags.
+func diagnoseStrings(evt dsp.ChordEvent, def *ChordDef) (muted []int, buzzing []int) {
+	if def == nil || evt.DetectedChord == "" || evt.Confidence < MinChordConfidenceForStringDiag {
+		return nil, nil
 	}
-	return nil
+	if len(evt.StringBandEnergy) != 6 || len(evt.StringBuzzRatio) != 6 || len(evt.StringBroadbandEnergy) != 6 {
+		return nil, nil
+	}
+	if len(def.OpenStringFingering) != 6 {
+		return nil, nil
+	}
+
+	var maxActiveEnergy float64
+	for i := 0; i < 6; i++ {
+		if def.OpenStringFingering[i] < 0 {
+			continue
+		}
+		if evt.StringBandEnergy[i] > maxActiveEnergy {
+			maxActiveEnergy = evt.StringBandEnergy[i]
+		}
+	}
+	if maxActiveEnergy < MinActiveStringEnergy {
+		return nil, nil
+	}
+
+	for i := 0; i < 6; i++ {
+		if def.OpenStringFingering[i] < 0 {
+			continue // intentionally muted in this chord shape
+		}
+		bandE := evt.StringBandEnergy[i]
+		buzzR := evt.StringBuzzRatio[i]
+		bbE := evt.StringBroadbandEnergy[i]
+
+		if bandE < MutedRelativeEnergyRatio*maxActiveEnergy && bandE < MutedAbsEnergyThreshold {
+			muted = append(muted, i)
+			continue
+		}
+		if buzzR > 0 && buzzR < BuzzHarmonicRatioThreshold && bbE >= BuzzBroadbandThreshold && bandE >= MinActiveStringEnergy {
+			buzzing = append(buzzing, i)
+		}
+	}
+	return muted, buzzing
 }
 
 func stringIndexToName(idx int) string {

@@ -32,15 +32,23 @@ func NewDropOldestQueue[T any](capacity int) *DropOldestQueue[T] {
 // Push enqueues item without blocking. If the queue is at capacity, the oldest
 // item is dropped and the drop counter is incremented.
 func (q *DropOldestQueue[T]) Push(item T) (droppedOldest bool) {
+	_, droppedOldest = q.PushReturningDropped(item)
+	return droppedOldest
+}
+
+// PushReturningDropped enqueues item without blocking, returning any dropped
+// oldest item when the queue was at capacity.
+func (q *DropOldestQueue[T]) PushReturningDropped(item T) (dropped T, wasDropped bool) {
 	q.mu.Lock()
 	if q.closed {
 		q.mu.Unlock()
-		return false
+		return dropped, false
 	}
 	if len(q.buf) >= q.cap {
+		dropped = q.buf[0]
 		q.buf = append(q.buf[:0], q.buf[1:]...)
 		q.dropped.Add(1)
-		droppedOldest = true
+		wasDropped = true
 	}
 	q.buf = append(q.buf, item)
 	q.mu.Unlock()
@@ -49,7 +57,7 @@ func (q *DropOldestQueue[T]) Push(item T) (droppedOldest bool) {
 	case q.notify <- struct{}{}:
 	default:
 	}
-	return droppedOldest
+	return dropped, wasDropped
 }
 
 // Pop blocks until an item is available, the queue is closed, or ctx is cancelled.

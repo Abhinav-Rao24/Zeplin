@@ -95,6 +95,14 @@ type LessonSession struct {
 	StrumRhythmCoached  bool
 	AnchorCueSpoken     bool
 
+	// Explicit per-attempt coaching guards (reset on FlipTransition and AdvanceStep)
+	CoachedHoldStart   bool
+	CoachedOneMore     bool
+	CoachedInversion   bool
+	CoachedMutedOrBuzz bool
+	CoachedWrongChord  bool
+	CoachedTransition  bool
+
 	// Mistake frequency map for personalized coaching
 	MistakeLog map[MistakeType]int
 
@@ -139,6 +147,18 @@ func (s *LessonSession) setStep(idx int) {
 	s.LastTransition = nil
 	s.AnchorCueSpoken = false
 	s.ResetStrumHold()
+	s.ResetAttemptCoaching()
+}
+
+// ResetAttemptCoaching clears all per-attempt spoken coaching guards.
+func (s *LessonSession) ResetAttemptCoaching() {
+	s.CoachedHoldStart = false
+	s.CoachedOneMore = false
+	s.CoachedInversion = false
+	s.CoachedMutedOrBuzz = false
+	s.CoachedWrongChord = false
+	s.CoachedTransition = false
+	s.StrumRhythmCoached = false
 }
 
 // ResetStrumHold clears inter-strum rhythm tracking for a new chord hold.
@@ -231,6 +251,7 @@ func (s *LessonSession) FlipTransition() {
 	if s.CurrentStep.Exercise == ExerciseTransition {
 		s.TransitionTurn = 1 - s.TransitionTurn
 		s.ResetStrumHold()
+		s.ResetAttemptCoaching()
 	}
 }
 

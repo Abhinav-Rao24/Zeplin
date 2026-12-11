@@ -1,14 +1,26 @@
 package dsp
 
+// ChordEventVersion is the current wire contract version between the AudioWorklet and Go.
+const ChordEventVersion = 2
+
 // ChordEvent is the structured telemetry payload emitted by the browser
 // AudioWorklet after a confirmed chord detection passes all three DSP gates
 // (RMS energy, spectral centroid, harmonic ratio). It flows to the Go core
 // via the LiveKit WebRTC DataChannel.
 type ChordEvent struct {
+	// Version is the payload schema version (must equal ChordEventVersion).
+	Version int `json:"version"`
+
+	// EventID uniquely identifies this event for tracing and deduplication.
+	EventID string `json:"event_id"`
+
 	// Event is always "chord_detected" for chord events.
 	Event string `json:"event"`
 
-	// TimestampMs is the AudioWorklet's currentTime (in ms) when the chord was confirmed.
+	// OnsetMs is the true strum onset position in the AudioWorklet clock (ms).
+	OnsetMs int64 `json:"onset_ms"`
+
+	// TimestampMs is the AudioWorklet's currentTime (in ms) when the chord was emitted.
 	TimestampMs int64 `json:"timestamp_ms"`
 
 	// DetectedChord is the matched chord name from the template library,
@@ -46,6 +58,17 @@ type ChordEvent struct {
 	// HarmonicRatio is the fraction of energy concentrated at harmonic partials.
 	// Used internally by Gate 3.
 	HarmonicRatio float64 `json:"harmonic_ratio"`
+
+	// StringBandEnergy is the normalized fundamental-band energy for each string [low E -> high e]
+	// at the pitch open_freq * 2^(fret/12) for the current shape.
+	StringBandEnergy []float64 `json:"string_band_energy"`
+
+	// StringBuzzRatio is the harmonic-to-broadband energy ratio per string [low E -> high e].
+	// Low values combined with high broadband energy indicate fret buzz.
+	StringBuzzRatio []float64 `json:"string_buzz_ratio"`
+
+	// StringBroadbandEnergy is the normalized broadband energy around each string's harmonics.
+	StringBroadbandEnergy []float64 `json:"string_broadband_energy"`
 }
 
 // TuningCalibrationEvent is emitted by the worklet during tuning calibration
@@ -74,11 +97,14 @@ type AnchorFinger struct {
 
 // UIStateUpdate is sent Go→Browser via DataChannel to drive the fretboard UI.
 type UIStateUpdate struct {
+	Version       int    `json:"version"`
+	EventID       string `json:"event_id"`
 	Event         string `json:"event"` // "lesson_state_update"
 	TargetChord   string `json:"target_chord"`
+	TargetFrets   []int  `json:"target_frets,omitempty"`
 	CurrentStreak int    `json:"current_streak"`
 	FeedbackText  string `json:"feedback_text"`
-	// StringStatus is a 6-element slice: "ok" | "muted" | "silent"
+	// StringStatus is a 6-element slice: "ok" | "muted" | "buzz" | "silent"
 	// Index 0 = low E string, Index 5 = high e string.
 	StringStatus  []string         `json:"string_status"`
 	Transition    *TransitionStats `json:"transition,omitempty"`

@@ -2,5 +2,6 @@
 *.exe
 *.db*
 development_issues.md
+client/worklet/
 frontend/.next/
 frontend/node_modules/

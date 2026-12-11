@@ -1,5 +1,6 @@
 .env
 *.exe
 *.db*
+development_issues.md
 frontend/.next/
 frontend/node_modules/

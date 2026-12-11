@@ -2,6 +2,7 @@ package lessons
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -927,6 +928,92 @@ func TestBoundedTTSQueueDropsStaleLines(t *testing.T) {
 	defer ttsMock.mu.Unlock()
 	if len(ttsMock.spoken) != 2 || ttsMock.spoken[0] != "line-0" || ttsMock.spoken[1] != "line-5" {
 		t.Fatalf("expected [line-0, line-5], got %v", ttsMock.spoken)
+	}
+}
+
+type failingTTSRunner struct{}
+
+func (f *failingTTSRunner) Speak(text string) error {
+	return errors.New("simulated TTS network failure")
+}
+
+type failingBrainRunner struct{}
+
+func (f *failingBrainRunner) ProcessTurn(ctx context.Context, sessionID string, text string) error {
+	return errors.New("simulated Groq network failure")
+}
+
+func TestDegradeWhenTTSAlwaysFailsAndLLMAlwaysFails(t *testing.T) {
+	var mu sync.Mutex
+	var updates []dsp.UIStateUpdate
+
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		mu.Lock()
+		updates = append(updates, u)
+		mu.Unlock()
+	})
+	defer orch.Close()
+
+	orch.SetTTSRunner(&failingTTSRunner{})
+	orch.SetBrainRunner(&failingBrainRunner{})
+
+	sessionID := "student-degraded"
+
+	// 1. Trigger TTS coaching line ("Good. Hold it steady.") -> TTS fails -> must appear in UI state
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		DetectedChord: "E_Minor",
+		Confidence:    0.95,
+		BassNote:      "E2",
+		TimestampMs:   1000,
+	})
+
+	// Wait briefly for ttsLoop to attempt Speak and publish fallback UI state
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var sawTTSFallback bool
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		for _, u := range updates {
+			if containsStr(u.FeedbackText, "Hold it steady") {
+				sawTTSFallback = true
+				break
+			}
+		}
+		mu.Unlock()
+		if sawTTSFallback {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !sawTTSFallback {
+		t.Fatalf("expected TTS fallback coaching line to be published as UI state")
+	}
+
+	// 2. Trigger LLM turn -> LLM fails -> canned fallback line must be published
+	orch.HandleSpeech(context.Background(), sessionID, "What is a fretboard?")
+
+	mu.Lock()
+	var sawLLMFallback bool
+	for _, u := range updates {
+		if containsStr(u.FeedbackText, "keep strumming") {
+			sawLLMFallback = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !sawLLMFallback {
+		t.Fatalf("expected canned LLM fallback line to be published as UI state")
+	}
+
+	// 3. Session must still be alive and evaluate subsequent chords without panicking
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		DetectedChord: "E_Minor",
+		Confidence:    0.95,
+		BassNote:      "E2",
+		TimestampMs:   2000,
+	})
+	sess := orch.GetOrCreateSession(sessionID)
+	if sess.SuccessStreak != 2 {
+		t.Errorf("expected session to remain alive with streak 2, got %d", sess.SuccessStreak)
 	}
 }
 

@@ -52,7 +52,13 @@ type fastTaskKind int
 const (
 	fastChord fastTaskKind = iota
 	fastSpeechPrep
+	fastFallbackFeedback
 )
+
+type ttsItem struct {
+	sessionID string
+	text      string
+}
 
 type speechPrepResult struct {
 	enriched      string
@@ -64,6 +70,7 @@ type fastTask struct {
 	sessionID  string
 	evt        dsp.ChordEvent
 	transcript string
+	feedback   string
 	prepReply  chan speechPrepResult
 	done       chan struct{}
 }
@@ -102,7 +109,8 @@ type Orchestrator struct {
 	// Dedicated fast/slow/TTS queues and lifecycle
 	fastCh             chan fastTask
 	slowCh             chan llmTask
-	ttsQueue           *dsp.DropOldestQueue[string]
+	ttsQueue           *dsp.DropOldestQueue[ttsItem]
+	lastSessionID      string
 	llmTimeout         time.Duration
 	droppedLateReplies atomic.Int64
 	ctx                context.Context
@@ -157,8 +165,8 @@ func NewOrchestrator(b *brain.Brain, t *tts.DeepgramStreamTTS, pub FeedbackPubli
 		feedbackCooldown: 1500 * time.Millisecond,
 		fastCh:           make(chan fastTask, 64),
 		slowCh:           make(chan llmTask, 16),
-		ttsQueue:         dsp.NewDropOldestQueue[string](1),
-		llmTimeout:       5 * time.Second,
+		ttsQueue:         dsp.NewDropOldestQueue[ttsItem](1),
+		llmTimeout:       8 * time.Second,
 		ctx:              ctx,
 		cancel:           cancel,
 	}
@@ -247,6 +255,12 @@ func (o *Orchestrator) fastPathLoop() {
 				if task.done != nil {
 					close(task.done)
 				}
+			case fastFallbackFeedback:
+				sess := o.GetOrCreateSession(task.sessionID)
+				o.publishState(sess, dsp.ChordEvent{}, task.feedback)
+				if task.done != nil {
+					close(task.done)
+				}
 			}
 		}
 	}
@@ -304,7 +318,7 @@ func (o *Orchestrator) runLLMTurn(task llmTask) error {
 
 func (o *Orchestrator) ttsLoop() {
 	for {
-		text, ok := o.ttsQueue.Pop(o.ctx)
+		item, ok := o.ttsQueue.Pop(o.ctx)
 		if !ok {
 			return
 		}
@@ -312,8 +326,37 @@ func (o *Orchestrator) ttsLoop() {
 		runner := o.ttsRunner
 		o.mu.Unlock()
 		if runner != nil {
-			_ = runner.Speak(text)
+			if err := runner.Speak(item.text); err != nil {
+				log.Printf("[TTS] Speak failed (%v); publishing coaching line to UI", err)
+				o.publishFallbackFeedback(item.sessionID, item.text)
+			}
 		}
+	}
+}
+
+func (o *Orchestrator) publishFallbackFeedback(sessionID, text string) {
+	if sessionID == "" {
+		o.mu.Lock()
+		sessionID = o.lastSessionID
+		o.mu.Unlock()
+	}
+	if sessionID == "" {
+		sessionID = "student-1"
+	}
+	done := make(chan struct{})
+	select {
+	case o.fastCh <- fastTask{
+		kind:      fastFallbackFeedback,
+		sessionID: sessionID,
+		feedback:  text,
+		done:      done,
+	}:
+	case <-o.ctx.Done():
+		return
+	}
+	select {
+	case <-done:
+	case <-o.ctx.Done():
 	}
 }
 
@@ -559,6 +602,9 @@ func (o *Orchestrator) HandleChordEvent(sessionID string, evt dsp.ChordEvent) {
 }
 
 func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent) {
+	o.mu.Lock()
+	o.lastSessionID = sessionID
+	o.mu.Unlock()
 	sess := o.GetOrCreateSession(sessionID)
 
 	// ── Milestone 2: Instrument Strum Barge-In with Acoustic Echo Guard ────
@@ -899,7 +945,10 @@ func (o *Orchestrator) HandleSpeech(ctx context.Context, sessionID string, trans
 	select {
 	case err := <-done:
 		if err != nil {
-			log.Printf("[Orchestrator] Brain error: %v", err)
+			log.Printf("[Orchestrator] Brain error (%v); publishing canned fallback and keeping session alive", err)
+			canned := "I hit a quick snag thinking—keep strumming and I'll catch up."
+			o.publishFallbackFeedback(sessionID, canned)
+			o.speakFor(sessionID, canned)
 		}
 	case <-ctx.Done():
 	case <-o.ctx.Done():
@@ -985,14 +1034,21 @@ func (o *Orchestrator) HandleTuningCalibration(sessionID string, evt dsp.TuningC
 // ── Internal Helpers ───────────────────────────────────────────────────────
 
 func (o *Orchestrator) speak(text string) {
+	o.speakFor("", text)
+}
+
+func (o *Orchestrator) speakFor(sessionID, text string) {
 	log.Printf("[TTS] %q", text)
 	o.mu.Lock()
 	hasRunner := o.ttsRunner != nil
+	if sessionID == "" {
+		sessionID = o.lastSessionID
+	}
 	o.mu.Unlock()
 	if !hasRunner {
 		return
 	}
-	if o.ttsQueue.Push(text) {
+	if o.ttsQueue.Push(ttsItem{sessionID: sessionID, text: text}) {
 		log.Printf("[TTS] Dropped stale queued utterance in favor of newer line: %q", text)
 	}
 }

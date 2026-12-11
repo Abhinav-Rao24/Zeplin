@@ -8,6 +8,13 @@ export interface AnchorFinger {
   fret: number;
 }
 
+export interface FeatureAvailability {
+  livekit: boolean;
+  stt: boolean;
+  tts: boolean;
+  llm: boolean;
+}
+
 export interface GuitarAudioState {
   connected: boolean;
   agentState: 'disconnected' | 'listening' | 'thinking' | 'speaking';
@@ -20,6 +27,7 @@ export interface GuitarAudioState {
   userSpeech?: string;
   stringStatus: string[];
   anchorFingers: AnchorFinger[];
+  features: FeatureAvailability;
 }
 
 export function useGuitarAudio() {
@@ -35,7 +43,19 @@ export function useGuitarAudio() {
     userSpeech: '',
     stringStatus: ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'],
     anchorFingers: [],
+    features: { livekit: true, stt: true, tts: true, llm: true },
   });
+
+  useEffect(() => {
+    fetch('/api/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data?.features) {
+          setState((prev) => ({ ...prev, features: data.features }));
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const roomRef = useRef<LiveKit.Room | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -135,6 +155,9 @@ export function useGuitarAudio() {
           const data = await res.json();
           token = data.token;
           livekitUrl = data.url || livekitUrl;
+          if (data.features) {
+            setState((prev) => ({ ...prev, features: data.features }));
+          }
         }
       } catch (e) {
         console.warn('Backend /api/token not reached:', e);

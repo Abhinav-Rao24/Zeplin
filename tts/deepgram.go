@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand"
 	"net/http"
 	"os"
 	"sync"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/gorilla/websocket"
 )
+
+const ttsTimeout = 3 * time.Second
 
 type ttsCmd struct {
 	cmdType string // "Speak", "Flush", "Clear"
@@ -72,6 +75,9 @@ type DeepgramStreamTTS struct {
 
 // NewDeepgramStreamTTS instantiates a Gorilla WebSocket client to Deepgram TTS.
 func NewDeepgramStreamTTS(apiKey string) (*DeepgramStreamTTS, error) {
+	if apiKey == "" {
+		return nil, fmt.Errorf("deepgram TTS API key is missing")
+	}
 	os.Setenv("DEEPGRAM_API_KEY", apiKey)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -92,7 +98,7 @@ func NewDeepgramStreamTTS(apiKey string) (*DeepgramStreamTTS, error) {
 	}
 	t.isFlushed.Store(true)
 
-	conn, err := t.dial()
+	conn, err := t.dialWithRetry()
 	if err != nil {
 		cancel()
 		return nil, err
@@ -106,13 +112,32 @@ func NewDeepgramStreamTTS(apiKey string) (*DeepgramStreamTTS, error) {
 	return t, nil
 }
 
-// dial opens a fresh WebSocket connection to Deepgram TTS.
+// dialWithRetry attempts to dial Deepgram TTS with a 3s timeout and one jittered retry.
+func (t *DeepgramStreamTTS) dialWithRetry() (*websocket.Conn, error) {
+	conn, err := t.dial()
+	if err == nil {
+		return conn, nil
+	}
+	jitter := time.Duration(150+rand.Intn(150)) * time.Millisecond
+	log.Printf("[TTS] Initial dial failed (%v); retrying once in %v...", err, jitter)
+	select {
+	case <-t.ctx.Done():
+		return nil, t.ctx.Err()
+	case <-time.After(jitter):
+	}
+	return t.dial()
+}
+
+// dial opens a fresh WebSocket connection to Deepgram TTS with a 3s handshake timeout.
 func (t *DeepgramStreamTTS) dial() (*websocket.Conn, error) {
 	headers := http.Header{}
 	headers.Add("Authorization", "Token "+t.apiKey)
 
+	dialer := websocket.Dialer{
+		HandshakeTimeout: ttsTimeout,
+	}
 	log.Println("Dialing Deepgram TTS WebSocket...")
-	conn, resp, err := websocket.DefaultDialer.Dial(t.wsURL, headers)
+	conn, resp, err := dialer.Dial(t.wsURL, headers)
 	if err != nil {
 		if resp != nil {
 			return nil, fmt.Errorf("failed to dial Deepgram TTS WS: %w (status: %s)", err, resp.Status)
@@ -264,7 +289,13 @@ func (t *DeepgramStreamTTS) writeLoop() {
 			}
 
 			t.mu.Lock()
+			if t.conn == nil {
+				t.mu.Unlock()
+				continue
+			}
+			_ = t.conn.SetWriteDeadline(time.Now().Add(ttsTimeout))
 			err = t.conn.WriteMessage(websocket.TextMessage, msg)
+			_ = t.conn.SetWriteDeadline(time.Time{})
 			t.mu.Unlock()
 			if err != nil {
 				// Log and continue — readLoop will detect the broken connection and reconnect.
@@ -278,6 +309,12 @@ func (t *DeepgramStreamTTS) writeLoop() {
 // It silently drops the token if a barge-in clear is in progress, and records
 // the spoken text in the rolling echo-detection buffer.
 func (t *DeepgramStreamTTS) Speak(text string) error {
+	if t == nil {
+		return fmt.Errorf("tts client is nil")
+	}
+	if t.reconnecting.Load() {
+		return fmt.Errorf("tts is reconnecting")
+	}
 	if t.clearing.Load() {
 		return nil
 	}
@@ -371,9 +408,15 @@ drainedAudio:
 
 // Close terminates the WebSocket connection cleanly.
 func (t *DeepgramStreamTTS) Close() error {
+	if t == nil {
+		return nil
+	}
 	t.cancel()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+	if t.conn == nil {
+		return nil
+	}
+	_ = t.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	return t.conn.Close()
 }

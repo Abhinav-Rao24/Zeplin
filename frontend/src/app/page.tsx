@@ -155,8 +155,17 @@ export default function ZeplinLessonPage() {
           </button>
         </div>
 
-        {/* Right: Day Streak Badge + MK White Avatar */}
+        {/* Right: Feature Degraded Pills + Day Streak Badge + MK White Avatar */}
         <div className="flex items-center gap-4">
+          {(!state.features.stt || !state.features.tts || !state.features.llm || !state.features.livekit) && (
+            <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/40 text-[11px] font-medium text-amber-300">
+              <span>Off:</span>
+              {!state.features.livekit && <span>LiveKit</span>}
+              {!state.features.stt && <span>STT</span>}
+              {!state.features.tts && <span>TTS</span>}
+              {!state.features.llm && <span>LLM</span>}
+            </div>
+          )}
           <div className="flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#0a151e] border border-[#142d3d] text-xs font-medium">
             <span className="text-white font-bold">{state.streak || 12}</span>
             <span className="text-slate-400">day streak</span>

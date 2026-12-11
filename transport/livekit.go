@@ -136,12 +136,14 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 	sm := &AgentStateMachine{}
 
 	telemetryRegistry := NewTelemetryRegistry()
-	ttsEngine.OnAudioFrame = func() {
-		telemetryRegistry.RecordFirstAudioFrame()
-	}
-	ttsEngine.OnFlushed = func() {
-		if ttsEngine.QueueLen() == 0 && sm.Is(StateSpeaking) {
-			transitionToListening(sm, telemetryRegistry)
+	if ttsEngine != nil {
+		ttsEngine.OnAudioFrame = func() {
+			telemetryRegistry.RecordFirstAudioFrame()
+		}
+		ttsEngine.OnFlushed = func() {
+			if ttsEngine.QueueLen() == 0 && sm.Is(StateSpeaking) {
+				transitionToListening(sm, telemetryRegistry)
+			}
 		}
 	}
 
@@ -154,10 +156,14 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 		log.Printf("[Barge-In] Interruption triggered for %s! Agent state: %s", targetSession, sm.Get())
 
 		// 1. Send Clear to Deepgram TTS to stop current audio generation.
-		ttsEngine.Clear()
+		if ttsEngine != nil {
+			ttsEngine.Clear()
+		}
 
 		// 2. Cancel the active Groq streaming turn.
-		brainInstance.Interrupt(targetSession)
+		if brainInstance != nil {
+			brainInstance.Interrupt(targetSession)
+		}
 
 		// 3. Signal the pacing loop to drain any unplayed audio frames.
 		select {
@@ -220,7 +226,10 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						}
 
 						// 3. Acoustic Echo Guard: If the text is acoustic echo of what was recently spoken or being spoken, drop it!
-						recentSpoken := ttsEngine.RecentSpokenText()
+						var recentSpoken string
+						if ttsEngine != nil {
+							recentSpoken = ttsEngine.RecentSpokenText()
+						}
 						if isAcousticEcho(text, recentSpoken) {
 							log.Printf("[Echo Guard] Discarding turn dispatch (acoustic echo of recent speech): %q", text)
 							return
@@ -244,11 +253,13 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							// clearing gate in Speak() and be silently dropped before we
 							// call StartNewTurn() to re-open the gate for the new response.
 							time.Sleep(60 * time.Millisecond)
-							ttsEngine.StartNewTurn()
+							if ttsEngine != nil {
+								ttsEngine.StartNewTurn()
+							}
 
 							if orch != nil {
 								orch.HandleSpeech(context.Background(), sessionID, t)
-							} else {
+							} else if brainInstance != nil {
 								if err := brainInstance.ProcessTurn(context.Background(), sessionID, t); err != nil {
 									log.Printf("Error processing turn for session %s: %v", sessionID, err)
 								}
@@ -280,12 +291,15 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						}
 
 						// If previous turn's audio finished or was flushed, cleanly revert to Listening
-						if sm.Is(StateSpeaking) && ttsEngine.QueueLen() == 0 && ttsEngine.IsFlushed() {
+						if sm.Is(StateSpeaking) && ttsEngine != nil && ttsEngine.QueueLen() == 0 && ttsEngine.IsFlushed() {
 							transitionToListening(sm, telemetryRegistry)
 						}
 
 						// Check acoustic echo against recent TTS
-						recentSpoken := ttsEngine.RecentSpokenText()
+						var recentSpoken string
+						if ttsEngine != nil {
+							recentSpoken = ttsEngine.RecentSpokenText()
+						}
 						isEcho := isAcousticEcho(transcript, recentSpoken)
 
 						// 2. Final Utterance Handling (MUST NOT DROP unless acoustic echo):
@@ -613,21 +627,32 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 	log.Println("Agent outbound voice track published successfully.")
 
 	// Wire brain callbacks to stream Groq tokens directly to the TTS pipeline.
-	brainInstance.OnToken = func(ctx context.Context, sessionID string, token string) {
-		telemetryRegistry.Get(sessionID).RecordFirstToken()
-		if err := ttsEngine.Speak(token); err != nil {
-			log.Printf("Error sending text token to TTS: %v", err)
+	if brainInstance != nil {
+		brainInstance.OnToken = func(ctx context.Context, sessionID string, token string) {
+			telemetryRegistry.Get(sessionID).RecordFirstToken()
+			if ttsEngine != nil {
+				if err := ttsEngine.Speak(token); err != nil {
+					log.Printf("Error sending text token to TTS: %v", err)
+				}
+			}
+		}
+		brainInstance.OnFlush = func(ctx context.Context, sessionID string) {
+			if ttsEngine != nil {
+				if err := ttsEngine.Flush(); err != nil {
+					log.Printf("Error flushing TTS: %v", err)
+				}
+			}
+		}
+		brainInstance.OnComplete = func(ctx context.Context, sessionID string, fullText string) {
+			if orch != nil {
+				orch.PublishFeedback(sessionID, fullText)
+			}
 		}
 	}
-	brainInstance.OnFlush = func(ctx context.Context, sessionID string) {
-		if err := ttsEngine.Flush(); err != nil {
-			log.Printf("Error flushing TTS: %v", err)
-		}
-	}
-	brainInstance.OnComplete = func(ctx context.Context, sessionID string, fullText string) {
-		if orch != nil {
-			orch.PublishFeedback(sessionID, fullText)
-		}
+
+	if ttsEngine == nil {
+		log.Println("[LiveKit] TTS engine unavailable — outbound audio pacer disabled (UI-only feedback).")
+		return room, nil
 	}
 
 	// Outbound audio pacer loop: pulls PCMU frames from the TTS engine and writes

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math/rand"
 	"os"
 	"time"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/deepgram/deepgram-go-sdk/v3/pkg/client/interfaces"
 	"github.com/deepgram/deepgram-go-sdk/v3/pkg/client/listen"
 )
+
+const sttConnectTimeout = 3 * time.Second
 
 // deepgramCallback implements msginterfaces.LiveMessageCallback
 type deepgramCallback struct {
@@ -50,8 +53,12 @@ type DeepgramStreamSTT struct {
 	cancel context.CancelFunc
 }
 
-// NewDeepgramStreamSTT creates and starts a new Deepgram live transcription session.
+// NewDeepgramStreamSTT creates and starts a new Deepgram live transcription session
+// with a 3s connection timeout and one jittered retry.
 func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, isFinal bool)) (*DeepgramStreamSTT, error) {
+	if apiKey == "" {
+		return nil, fmt.Errorf("deepgram STT API key is missing")
+	}
 	os.Setenv("DEEPGRAM_API_KEY", apiKey)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -84,21 +91,41 @@ func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, is
 	}
 
 	cb := &deepgramCallback{
-		onTranscript:    onTranscript,
+		onTranscript: onTranscript,
 	}
 
-	// Initialize the websocket client
-	ws, err := listen.NewWebSocketUsingCallbackWithDefaults(ctx, tOptions, cb)
+	connectOnce := func() (*listen.WSCallback, error) {
+		ws, err := listen.NewWebSocketUsingCallbackWithDefaults(ctx, tOptions, cb)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create Deepgram WS: %v", err)
+		}
+		resCh := make(chan bool, 1)
+		go func() {
+			resCh <- ws.Connect()
+		}()
+		select {
+		case ok := <-resCh:
+			if !ok {
+				ws.Finish()
+				return nil, fmt.Errorf("failed to connect to Deepgram WS")
+			}
+			return ws, nil
+		case <-time.After(sttConnectTimeout):
+			ws.Finish()
+			return nil, fmt.Errorf("deepgram STT connect timed out after %v", sttConnectTimeout)
+		}
+	}
+
+	ws, err := connectOnce()
 	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("failed to create Deepgram WS: %v", err)
-	}
-
-	// Connect
-	bConnected := ws.Connect()
-	if !bConnected {
-		cancel()
-		return nil, fmt.Errorf("failed to connect to Deepgram WS")
+		jitter := time.Duration(150+rand.Intn(150)) * time.Millisecond
+		log.Printf("[STT] Initial connect failed (%v); retrying once in %v...", err, jitter)
+		time.Sleep(jitter)
+		ws, err = connectOnce()
+		if err != nil {
+			cancel()
+			return nil, err
+		}
 	}
 
 	log.Println("Deepgram STT connection established.")
@@ -130,6 +157,9 @@ func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, is
 
 // Write implements io.Writer so we can stream data (e.g. from OggWriter) directly to Deepgram
 func (d *DeepgramStreamSTT) Write(p []byte) (n int, err error) {
+	if d == nil || d.ws == nil {
+		return 0, fmt.Errorf("deepgram stt stream unavailable")
+	}
 	select {
 	case <-d.ctx.Done():
 		return 0, fmt.Errorf("deepgram stream context cancelled")

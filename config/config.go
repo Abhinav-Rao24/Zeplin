@@ -10,7 +10,15 @@ import (
 	"github.com/joho/godotenv"
 )
 
-// Config holds the validated environment variables
+// FeatureAvailability tracks which external integrations have credentials configured.
+type FeatureAvailability struct {
+	LiveKit bool `json:"livekit"`
+	STT     bool `json:"stt"`
+	TTS     bool `json:"tts"`
+	LLM     bool `json:"llm"`
+}
+
+// Config holds the environment variables and degraded-mode feature flags.
 type Config struct {
 	LivekitURL       string
 	LivekitAPIKey    string
@@ -18,6 +26,9 @@ type Config struct {
 	TTSAPIKey        string
 	DeepgramAPIKey   string
 	GroqAPIKey       string
+
+	MissingKeys []string
+	Features    FeatureAvailability
 
 	// Guitar co-pilot settings (all optional with sensible defaults)
 
@@ -54,16 +65,13 @@ func Load() *Config {
 	}
 
 	var missingKeys []string
-	
+
 	for _, key := range requiredKeys {
 		val := os.Getenv(key)
 		if strings.TrimSpace(val) == "" {
 			missingKeys = append(missingKeys, key)
+			log.Printf("[Config] WARNING: Required key %s is missing — affected features will be marked off", key)
 		}
-	}
-
-	if len(missingKeys) > 0 {
-		log.Fatalf("CRITICAL ERROR: The following required environment variables are missing or blank:\n- %s\n\nPlease ensure they are set in the .env file or environment.", strings.Join(missingKeys, "\n- "))
 	}
 
 	httpPort := strings.TrimSpace(os.Getenv("HTTP_PORT"))
@@ -87,18 +95,34 @@ func Load() *Config {
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TTS_QUEUE_CAP"))); err == nil && v > 0 {
 		ttsQueueCap = v
 	}
-	llmTimeout := 5 * time.Second
+	llmTimeout := 8 * time.Second
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LLM_TIMEOUT_MS"))); err == nil && v > 0 {
 		llmTimeout = time.Duration(v) * time.Millisecond
 	}
 
+	lkURL := strings.TrimSpace(os.Getenv("LIVEKIT_URL"))
+	lkKey := strings.TrimSpace(os.Getenv("LIVEKIT_API_KEY"))
+	lkSecret := strings.TrimSpace(os.Getenv("LIVEKIT_API_SECRET"))
+	ttsKey := strings.TrimSpace(os.Getenv("TTS_API_KEY"))
+	dgKey := strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY"))
+	groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+
+	features := FeatureAvailability{
+		LiveKit: lkURL != "" && lkKey != "" && lkSecret != "",
+		STT:     dgKey != "",
+		TTS:     ttsKey != "" && dgKey != "",
+		LLM:     groqKey != "",
+	}
+
 	return &Config{
-		LivekitURL:           strings.TrimSpace(os.Getenv("LIVEKIT_URL")),
-		LivekitAPIKey:        strings.TrimSpace(os.Getenv("LIVEKIT_API_KEY")),
-		LivekitAPISecret:     strings.TrimSpace(os.Getenv("LIVEKIT_API_SECRET")),
-		TTSAPIKey:            strings.TrimSpace(os.Getenv("TTS_API_KEY")),
-		DeepgramAPIKey:       strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY")),
-		GroqAPIKey:           strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
+		LivekitURL:           lkURL,
+		LivekitAPIKey:        lkKey,
+		LivekitAPISecret:     lkSecret,
+		TTSAPIKey:            ttsKey,
+		DeepgramAPIKey:       dgKey,
+		GroqAPIKey:           groqKey,
+		MissingKeys:          missingKeys,
+		Features:             features,
 		HTTPPort:             httpPort,
 		RMSGateDBFS:          rmsGate,
 		TuningToleranceCents: tuningTol,

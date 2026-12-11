@@ -6,13 +6,17 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Abhinav-Rao24/Zeplin/memory"
 	"github.com/sashabaranov/go-openai"
 )
+
+const groqDefaultTimeout = 8 * time.Second
 
 type turnState struct {
 	cancel context.CancelFunc
@@ -56,6 +60,12 @@ func (b *Brain) ProcessTurn(ctx context.Context, sessionID string, text string) 
 
 	// Intercept any active generation
 	b.Interrupt(sessionID)
+
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancelDeadline context.CancelFunc
+		ctx, cancelDeadline = context.WithTimeout(ctx, groqDefaultTimeout)
+		defer cancelDeadline()
+	}
 
 	turnCtx, cancel := context.WithCancel(ctx)
 	tState := &turnState{cancel: cancel}
@@ -112,8 +122,17 @@ Guidelines:
 		Stream:   true,
 	}
 
-	// 3. Invoke the stream
+	// 3. Invoke the stream with one jittered retry
 	stream, err := b.client.CreateChatCompletionStream(turnCtx, req)
+	if err != nil && turnCtx.Err() == nil {
+		jitter := time.Duration(150+rand.Intn(150)) * time.Millisecond
+		log.Printf("[Brain] Groq stream failed (%v); retrying once in %v...", err, jitter)
+		select {
+		case <-turnCtx.Done():
+		case <-time.After(jitter):
+			stream, err = b.client.CreateChatCompletionStream(turnCtx, req)
+		}
+	}
 	if err != nil {
 		log.Printf("[Brain] Groq stream initiation error: %v", err)
 		fallback := "Sorry, I had a quick hiccup—can you repeat that?"

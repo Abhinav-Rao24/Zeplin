@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/Abhinav-Rao24/Zeplin/config"
 	"github.com/Abhinav-Rao24/Zeplin/memory"
 	"github.com/livekit/protocol/auth"
 )
@@ -20,6 +21,8 @@ type HTTPServerConfig struct {
 	LivekitAPISecret string
 	DefaultRoom      string
 	Store            *memory.SQLiteStore
+	Features         config.FeatureAvailability
+	MissingKeys      []string
 }
 
 // ServeClient starts the embedded HTTP server, serving static frontend assets
@@ -86,11 +89,23 @@ func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"token":    token,
-			"url":      cfg.LivekitURL,
-			"room":     room,
-			"identity": identity,
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":        token,
+			"url":          cfg.LivekitURL,
+			"room":         room,
+			"identity":     identity,
+			"features":     cfg.Features,
+			"missing_keys": cfg.MissingKeys,
+		})
+	})
+
+	// 2b. Feature availability endpoint (/api/status)
+	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"features":     cfg.Features,
+			"missing_keys": cfg.MissingKeys,
 		})
 	})
 

@@ -45,25 +45,42 @@ func main() {
 
 	// ── Groq Brain (guitar coach persona) ─────────────────────────────────
 	ctx := context.Background()
-	brainEngine, err := brain.NewBrain(ctx, cfg.GroqAPIKey, sqlStore)
-	if err != nil {
-		log.Fatalf("Failed to initialize Groq brain: %v", err)
+	var brainEngine *brain.Brain
+	if cfg.Features.LLM {
+		var bErr error
+		brainEngine, bErr = brain.NewBrain(ctx, cfg.GroqAPIKey, sqlStore)
+		if bErr != nil {
+			log.Printf("[Startup] WARNING: Failed to initialize Groq brain (%v); LLM features disabled", bErr)
+			cfg.Features.LLM = false
+		} else {
+			log.Println("Guitar coach brain (Groq/Llama) initialized.")
+		}
+	} else {
+		log.Println("[Startup] GROQ_API_KEY missing — LLM features disabled.")
 	}
-	log.Println("Guitar coach brain (Groq/Llama) initialized.")
 
 	// ── Deepgram TTS Streaming Engine ─────────────────────────────────────
-	ttsEngine, err := tts.NewDeepgramStreamTTS(cfg.DeepgramAPIKey)
-	if err != nil {
-		log.Fatalf("Failed to initialize Deepgram TTS: %v", err)
+	var ttsEngine *tts.DeepgramStreamTTS
+	if cfg.Features.TTS {
+		var tErr error
+		ttsEngine, tErr = tts.NewDeepgramStreamTTS(cfg.DeepgramAPIKey)
+		if tErr != nil {
+			log.Printf("[Startup] WARNING: Failed to initialize Deepgram TTS (%v); falling back to UI-only coaching", tErr)
+			cfg.Features.TTS = false
+		} else {
+			defer ttsEngine.Close()
+			log.Println("Deepgram TTS engine initialized.")
+		}
+	} else {
+		log.Println("[Startup] TTS_API_KEY / DEEPGRAM_API_KEY missing — TTS disabled, using UI-only coaching.")
 	}
-	defer ttsEngine.Close()
-	log.Println("Deepgram TTS engine initialized.")
 
 	// ── Lesson Orchestrator ────────────────────────────────────────────────
 	orchestrator := lessons.NewOrchestrator(brainEngine, ttsEngine, nil)
 	orchestrator.SetStore(sqlStore)
 	orchestrator.SetLLMTimeout(cfg.LLMTimeout)
 	orchestrator.SetTTSQueueCap(cfg.TTSQueueCap)
+	defer orchestrator.Close()
 	log.Println("Lesson orchestrator initialized with SQLite persistence.")
 
 	// ── HTTP Client Server (embed.FS + /api/token → localhost:8080) ────────
@@ -78,23 +95,31 @@ func main() {
 		LivekitAPISecret: cfg.LivekitAPISecret,
 		DefaultRoom:      "voice-agent-room",
 		Store:            sqlStore,
+		Features:         cfg.Features,
+		MissingKeys:      cfg.MissingKeys,
 	}, subFS)
 	log.Printf("Client available at http://localhost:%s", cfg.HTTPPort)
 
 	// ── LiveKit Room Connection ────────────────────────────────────────────
-	room, err := transport.ConnectLiveKit(
-		cfg.LivekitURL,
-		cfg.LivekitAPIKey,
-		cfg.LivekitAPISecret,
-		cfg.DeepgramAPIKey,
-		brainEngine,
-		ttsEngine,
-		orchestrator,
-	)
-	if err != nil {
-		log.Fatalf("Failed to connect to LiveKit: %v", err)
+	if cfg.Features.LiveKit {
+		room, lkErr := transport.ConnectLiveKit(
+			cfg.LivekitURL,
+			cfg.LivekitAPIKey,
+			cfg.LivekitAPISecret,
+			cfg.DeepgramAPIKey,
+			brainEngine,
+			ttsEngine,
+			orchestrator,
+		)
+		if lkErr != nil {
+			log.Printf("[Startup] WARNING: Failed to connect to LiveKit (%v); running in degraded HTTP-only mode", lkErr)
+			cfg.Features.LiveKit = false
+		} else {
+			defer room.Disconnect()
+		}
+	} else {
+		log.Println("[Startup] LiveKit credentials missing — running in degraded local mode.")
 	}
-	defer room.Disconnect()
 
 	// ── Signal Handling ────────────────────────────────────────────────────
 	log.Println("Zeplin Guitar Co-Pilot is active. Open http://localhost:" + cfg.HTTPPort + " in your browser.")

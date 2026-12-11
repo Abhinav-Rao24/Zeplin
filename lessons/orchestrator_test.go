@@ -867,4 +867,67 @@ func TestFastPathUnblockedBy5sSlowLLM(t *testing.T) {
 	}
 }
 
+type blockingTTSRunner struct {
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	spoken  []string
+}
+
+func (t *blockingTTSRunner) Speak(text string) error {
+	t.mu.Lock()
+	isFirst := len(t.spoken) == 0
+	t.spoken = append(t.spoken, text)
+	t.mu.Unlock()
+
+	if isFirst {
+		select {
+		case t.started <- struct{}{}:
+		default:
+		}
+		<-t.release
+	}
+	return nil
+}
+
+func TestBoundedTTSQueueDropsStaleLines(t *testing.T) {
+	orch := NewOrchestrator(nil, nil, nil)
+	defer orch.Close()
+
+	ttsMock := &blockingTTSRunner{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	orch.SetTTSRunner(ttsMock)
+
+	// First line blocks inside ttsLoop
+	orch.speak("line-0")
+	select {
+	case <-ttsMock.started:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("ttsLoop did not start speaking line-0")
+	}
+
+	// Push 5 newer lines while TTS is blocked; cap=1 so each newer line replaces the queued one
+	for i := 1; i <= 5; i++ {
+		orch.speak("line-" + string(rune('0'+i)))
+	}
+
+	if depth := orch.TTSQueueDepth(); depth != 1 {
+		t.Fatalf("expected TTS queue depth 1, got %d", depth)
+	}
+	if dropped := orch.TTSDropped(); dropped != 4 {
+		t.Fatalf("expected 4 dropped stale TTS lines, got %d", dropped)
+	}
+
+	close(ttsMock.release)
+	time.Sleep(50 * time.Millisecond)
+
+	ttsMock.mu.Lock()
+	defer ttsMock.mu.Unlock()
+	if len(ttsMock.spoken) != 2 || ttsMock.spoken[0] != "line-0" || ttsMock.spoken[1] != "line-5" {
+		t.Fatalf("expected [line-0, line-5], got %v", ttsMock.spoken)
+	}
+}
+
 

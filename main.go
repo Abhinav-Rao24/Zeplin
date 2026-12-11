@@ -62,6 +62,8 @@ func main() {
 	// ── Lesson Orchestrator ────────────────────────────────────────────────
 	orchestrator := lessons.NewOrchestrator(brainEngine, ttsEngine, nil)
 	orchestrator.SetStore(sqlStore)
+	orchestrator.SetLLMTimeout(cfg.LLMTimeout)
+	orchestrator.SetTTSQueueCap(cfg.TTSQueueCap)
 	log.Println("Lesson orchestrator initialized with SQLite persistence.")
 
 	// ── HTTP Client Server (embed.FS + /api/token → localhost:8080) ────────

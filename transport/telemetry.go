@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,6 +37,9 @@ type SessionTelemetry struct {
 	m2             float64 // Running sum of squared differences from the mean (Welford)
 	sumOfIntervals float64 // in milliseconds
 	sumOfSquares   float64 // sum((interval_ms - 20.0)^2)
+
+	// Reference to DataChannel queue stats if attached
+	registry *TelemetryRegistry
 }
 
 // StartThinking is called when the state machine transitions to StateThinking.
@@ -130,10 +134,17 @@ func (s *SessionTelemetry) CompileAndReport() {
 	ttft := s.ttft
 	ttfa := s.ttfa
 	sessionID := s.sessionID
+	reg := s.registry
 	s.mu.Unlock() // Release lock immediately before console I/O to avoid blocking pacing
 
 	if n == 0 {
 		return
+	}
+
+	var dcDepth int64
+	var dcDropped int64
+	if reg != nil {
+		dcDepth, dcDropped = reg.DataChannelQueueStats()
 	}
 
 	// Output structured slog logs
@@ -150,6 +161,10 @@ func (s *SessionTelemetry) CompileAndReport() {
 			slog.Float64("pacing_jitter_variance_ms2", jitterVariance),
 			slog.Float64("avg_pacing_interval_ms", avgInterval),
 			slog.String("note", "Measures client loop pacing stability against 20ms baseline"),
+		),
+		slog.Group("datachannel_queue",
+			slog.Int64("current_depth", dcDepth),
+			slog.Int64("dropped_events", dcDropped),
 		),
 	)
 
@@ -169,6 +184,7 @@ func (s *SessionTelemetry) CompileAndReport() {
 │   • Avg Pacing Interval:          %8.2f ms             │
 │   • Jitter Std Deviation:         %8.2f ms             │
 │   • Jitter Variance:              %8.2f ms²            │
+│   • DataChannel Queue (Depth/Drop): %3d / %-8d       │
 └────────────────────────────────────────────────────────┘
 `,
 		sessionID,
@@ -178,6 +194,8 @@ func (s *SessionTelemetry) CompileAndReport() {
 		avgInterval,
 		jitterStdDev,
 		jitterVariance,
+		dcDepth,
+		dcDropped,
 	)
 }
 
@@ -186,6 +204,8 @@ type TelemetryRegistry struct {
 	mu              sync.RWMutex
 	sessions        map[string]*SessionTelemetry
 	activeSessionID string
+	dcQueueDepth    atomic.Int64
+	dcQueueDropped  atomic.Int64
 }
 
 // NewTelemetryRegistry creates a new TelemetryRegistry.
@@ -195,13 +215,24 @@ func NewTelemetryRegistry() *TelemetryRegistry {
 	}
 }
 
+// RecordDataChannelQueue updates the current depth and total dropped count of the DataChannel event queue.
+func (r *TelemetryRegistry) RecordDataChannelQueue(depth int, dropped int64) {
+	r.dcQueueDepth.Store(int64(depth))
+	r.dcQueueDropped.Store(dropped)
+}
+
+// DataChannelQueueStats returns the latest DataChannel queue depth and dropped event count.
+func (r *TelemetryRegistry) DataChannelQueueStats() (depth int64, dropped int64) {
+	return r.dcQueueDepth.Load(), r.dcQueueDropped.Load()
+}
+
 // Get retrieves or creates the SessionTelemetry tracker for the session ID.
 func (r *TelemetryRegistry) Get(sessionID string) *SessionTelemetry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s, exists := r.sessions[sessionID]
 	if !exists {
-		s = &SessionTelemetry{sessionID: sessionID}
+		s = &SessionTelemetry{sessionID: sessionID, registry: r}
 		r.sessions[sessionID] = s
 	}
 	return s

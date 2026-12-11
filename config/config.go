@@ -3,7 +3,9 @@ package config
 import (
 	"log"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -27,6 +29,12 @@ type Config struct {
 	// TuningToleranceCents is the maximum acceptable tuning offset in cents
 	// before Zeplin warns the student to retune. Default: "20".
 	TuningToleranceCents string
+	// DataChannelQueueCap is the bounded capacity of the DataChannel event queue. Default: 32.
+	DataChannelQueueCap int
+	// TTSQueueCap is the bounded capacity of the TTS utterance queue. Default: 1.
+	TTSQueueCap int
+	// LLMTimeout is the per-turn timeout for slow-path LLM calls. Default: 5s.
+	LLMTimeout time.Duration
 }
 
 // Load verifies and loads required configuration variables from a .env file and environment
@@ -71,6 +79,19 @@ func Load() *Config {
 		tuningTol = "20"
 	}
 
+	dcQueueCap := 32
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("DATACHANNEL_QUEUE_CAP"))); err == nil && v > 0 {
+		dcQueueCap = v
+	}
+	ttsQueueCap := 1
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TTS_QUEUE_CAP"))); err == nil && v > 0 {
+		ttsQueueCap = v
+	}
+	llmTimeout := 5 * time.Second
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LLM_TIMEOUT_MS"))); err == nil && v > 0 {
+		llmTimeout = time.Duration(v) * time.Millisecond
+	}
+
 	return &Config{
 		LivekitURL:           strings.TrimSpace(os.Getenv("LIVEKIT_URL")),
 		LivekitAPIKey:        strings.TrimSpace(os.Getenv("LIVEKIT_API_KEY")),
@@ -81,5 +102,8 @@ func Load() *Config {
 		HTTPPort:             httpPort,
 		RMSGateDBFS:          rmsGate,
 		TuningToleranceCents: tuningTol,
+		DataChannelQueueCap:  dcQueueCap,
+		TTSQueueCap:          ttsQueueCap,
+		LLMTimeout:           llmTimeout,
 	}
 }

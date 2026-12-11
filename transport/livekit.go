@@ -562,7 +562,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 	}
 
 	if orch != nil {
-		AttachDataChannelHandler(roomCB, orch)
+		AttachDataChannelHandler(roomCB, orch, WithTelemetryRegistry(telemetryRegistry))
 	}
 
 	roomName := strings.TrimSpace(os.Getenv("LIVEKIT_ROOM_NAME"))

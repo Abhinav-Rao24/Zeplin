@@ -42,6 +42,11 @@ type BrainRunner interface {
 	ProcessTurn(ctx context.Context, sessionID string, text string) error
 }
 
+// TTSRunner abstracts the TTS speech sink.
+type TTSRunner interface {
+	Speak(text string) error
+}
+
 type fastTaskKind int
 
 const (
@@ -81,6 +86,7 @@ type Orchestrator struct {
 	brain        *brain.Brain
 	brainRunner  BrainRunner
 	tts          *tts.DeepgramStreamTTS
+	ttsRunner    TTSRunner
 	publisher    FeedbackPublisher
 	store        Store
 	stateChecker AgentStateChecker
@@ -93,10 +99,10 @@ type Orchestrator struct {
 	lastFeedbackText string
 	feedbackCooldown time.Duration
 
-	// Dedicated fast/slow/TTS channels and lifecycle
+	// Dedicated fast/slow/TTS queues and lifecycle
 	fastCh             chan fastTask
 	slowCh             chan llmTask
-	ttsCh              chan string
+	ttsQueue           *dsp.DropOldestQueue[string]
 	llmTimeout         time.Duration
 	droppedLateReplies atomic.Int64
 	ctx                context.Context
@@ -137,16 +143,21 @@ func NewOrchestrator(b *brain.Brain, t *tts.DeepgramStreamTTS, pub FeedbackPubli
 	if b != nil {
 		runner = b
 	}
+	var ttsRunner TTSRunner
+	if t != nil {
+		ttsRunner = t
+	}
 	o := &Orchestrator{
 		brain:            b,
 		brainRunner:      runner,
 		tts:              t,
+		ttsRunner:        ttsRunner,
 		publisher:        pub,
 		sessions:         make(map[string]*LessonSession),
 		feedbackCooldown: 1500 * time.Millisecond,
 		fastCh:           make(chan fastTask, 64),
 		slowCh:           make(chan llmTask, 16),
-		ttsCh:            make(chan string, 32),
+		ttsQueue:         dsp.NewDropOldestQueue[string](1),
 		llmTimeout:       5 * time.Second,
 		ctx:              ctx,
 		cancel:           cancel,
@@ -162,6 +173,9 @@ func (o *Orchestrator) Close() {
 	if o.cancel != nil {
 		o.cancel()
 	}
+	if o.ttsQueue != nil {
+		o.ttsQueue.Close()
+	}
 }
 
 // SetBrainRunner overrides the slow-path LLM runner (useful for tests).
@@ -169,6 +183,36 @@ func (o *Orchestrator) SetBrainRunner(runner BrainRunner) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.brainRunner = runner
+}
+
+// SetTTSRunner overrides the TTS runner (useful for tests).
+func (o *Orchestrator) SetTTSRunner(runner TTSRunner) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.ttsRunner = runner
+}
+
+// SetTTSQueueCap configures the bounded capacity of the TTS queue.
+func (o *Orchestrator) SetTTSQueueCap(capacity int) {
+	if o.ttsQueue != nil {
+		o.ttsQueue.SetCapacity(capacity)
+	}
+}
+
+// TTSDropped returns the number of stale TTS lines dropped when replaced or overflowed.
+func (o *Orchestrator) TTSDropped() int64 {
+	if o.ttsQueue == nil {
+		return 0
+	}
+	return o.ttsQueue.Dropped()
+}
+
+// TTSQueueDepth returns the current depth of the TTS queue.
+func (o *Orchestrator) TTSQueueDepth() int {
+	if o.ttsQueue == nil {
+		return 0
+	}
+	return o.ttsQueue.Len()
 }
 
 // SetLLMTimeout configures the per-turn timeout for the slow LLM path.
@@ -260,13 +304,15 @@ func (o *Orchestrator) runLLMTurn(task llmTask) error {
 
 func (o *Orchestrator) ttsLoop() {
 	for {
-		select {
-		case <-o.ctx.Done():
+		text, ok := o.ttsQueue.Pop(o.ctx)
+		if !ok {
 			return
-		case text := <-o.ttsCh:
-			if o.tts != nil {
-				o.tts.Speak(text)
-			}
+		}
+		o.mu.Lock()
+		runner := o.ttsRunner
+		o.mu.Unlock()
+		if runner != nil {
+			_ = runner.Speak(text)
 		}
 	}
 }
@@ -940,13 +986,14 @@ func (o *Orchestrator) HandleTuningCalibration(sessionID string, evt dsp.TuningC
 
 func (o *Orchestrator) speak(text string) {
 	log.Printf("[TTS] %q", text)
-	if o.tts == nil {
+	o.mu.Lock()
+	hasRunner := o.ttsRunner != nil
+	o.mu.Unlock()
+	if !hasRunner {
 		return
 	}
-	select {
-	case o.ttsCh <- text:
-	default:
-		log.Printf("[TTS] Queue full, dropping utterance: %q", text)
+	if o.ttsQueue.Push(text) {
+		log.Printf("[TTS] Dropped stale queued utterance in favor of newer line: %q", text)
 	}
 }
 
@@ -954,12 +1001,13 @@ func (o *Orchestrator) speak(text string) {
 // utterance, or the cooldown period has elapsed.
 func (o *Orchestrator) speakCooled(text string) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if text == o.lastFeedbackText && time.Since(o.lastFeedbackAt) < o.feedbackCooldown {
+		o.mu.Unlock()
 		return
 	}
 	o.lastFeedbackText = text
 	o.lastFeedbackAt = time.Now()
+	o.mu.Unlock()
 	o.speak(text)
 }
 

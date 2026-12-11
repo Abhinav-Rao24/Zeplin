@@ -80,6 +80,7 @@ func main() {
 	orchestrator.SetStore(sqlStore)
 	orchestrator.SetLLMTimeout(cfg.LLMTimeout)
 	orchestrator.SetTTSQueueCap(cfg.TTSQueueCap)
+	orchestrator.SetPerStringDiagnostics(cfg.PerStringDiagnostics)
 	defer orchestrator.Close()
 	log.Println("Lesson orchestrator initialized with SQLite persistence.")
 

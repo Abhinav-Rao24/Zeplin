@@ -106,7 +106,8 @@ type UIStateUpdate struct {
 	FeedbackText  string `json:"feedback_text"`
 	// StringStatus is a 6-element slice: "ok" | "muted" | "buzz" | "silent"
 	// Index 0 = low E string, Index 5 = high e string.
-	StringStatus  []string         `json:"string_status"`
-	Transition    *TransitionStats `json:"transition,omitempty"`
-	AnchorFingers []AnchorFinger   `json:"anchor_fingers,omitempty"`
+	StringStatus          []string         `json:"string_status"`
+	Transition            *TransitionStats `json:"transition,omitempty"`
+	AnchorFingers         []AnchorFinger   `json:"anchor_fingers,omitempty"`
+	ExperimentalPerString bool             `json:"experimental_per_string,omitempty"`
 }

@@ -293,6 +293,7 @@ func TestStrumBargeInAndAcousticGuard(t *testing.T) {
 
 func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {})
+	orch.SetPerStringDiagnostics(true)
 	sessionID := "student-telemetry"
 	sess := orch.GetOrCreateSession(sessionID)
 
@@ -388,6 +389,7 @@ func TestMutedStringPhysicalDiagnosis(t *testing.T) {
 	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
 		lastUpdate = u
 	})
+	orch.SetPerStringDiagnostics(true)
 
 	sessionID := "student-muted-test"
 	sess := orch.GetOrCreateSession(sessionID)
@@ -1172,6 +1174,7 @@ func (r *recordingTTSRunner) Speak(text string) error {
 func TestAttemptCoachingGuards(t *testing.T) {
 	orch := NewOrchestrator(nil, nil, nil)
 	defer orch.Close()
+	orch.SetPerStringDiagnostics(true)
 	rec := &recordingTTSRunner{}
 	orch.SetTTSRunner(rec)
 
@@ -1247,6 +1250,74 @@ func TestDroppedTTSPublishesToUI(t *testing.T) {
 	close(ttsMock.release)
 	if !sawDropped {
 		t.Fatalf("expected dropped TTS line-1 to be published to UI")
+	}
+}
+
+func TestPerStringDiagnosticsDisabledByDefault(t *testing.T) {
+	var mu sync.Mutex
+	var lastUpdate dsp.UIStateUpdate
+	orch := NewOrchestrator(nil, nil, func(u dsp.UIStateUpdate) {
+		mu.Lock()
+		lastUpdate = u
+		mu.Unlock()
+	})
+	defer orch.Close()
+
+	rec := &recordingTTSRunner{}
+	orch.SetTTSRunner(rec)
+
+	if orch.PerStringDiagnostics() {
+		t.Fatalf("expected PerStringDiagnostics to be false by default")
+	}
+
+	sessionID := "student-flag-off"
+	sess := orch.GetOrCreateSession(sessionID)
+
+	// Feed a muted-B-string E_Minor event while PerStringDiagnostics is false.
+	// It must NOT speak any muted/buzz line and must NOT flag B string (index 4) in UIStateUpdate,
+	// while normal chord ID & streak coaching still fires.
+	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
+		Version:               dsp.ChordEventVersion,
+		DetectedChord:         "E_Minor",
+		Confidence:            0.84,
+		BassNote:              "E2",
+		OnsetMs:               1000,
+		StringBandEnergy:      []float64{0.18, 0.16, 0.15, 0.14, 0.004, 0.13},
+		StringBuzzRatio:       []float64{0.60, 0.58, 0.57, 0.55, 0.35, 0.51},
+		StringBroadbandEnergy: []float64{0.22, 0.20, 0.20, 0.19, 0.02, 0.17},
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	if sess.MistakeLog[MistakeMutedString] != 0 {
+		t.Errorf("expected 0 muted-string mistakes when flag is off, got %d", sess.MistakeLog[MistakeMutedString])
+	}
+	if sess.SuccessStreak != 1 {
+		t.Errorf("expected normal streak coaching to advance streak to 1, got %d", sess.SuccessStreak)
+	}
+
+	mu.Lock()
+	statusB := lastUpdate.StringStatus[4]
+	expFlag := lastUpdate.ExperimentalPerString
+	mu.Unlock()
+
+	if statusB != "ok" {
+		t.Errorf("expected StringStatus[4] to be 'ok' when flag is off, got %q", statusB)
+	}
+	if expFlag {
+		t.Errorf("expected ExperimentalPerString to be false on UIStateUpdate")
+	}
+
+	rec.mu.Lock()
+	spoken := append([]string(nil), rec.spoken...)
+	rec.mu.Unlock()
+
+	for _, line := range spoken {
+		if containsStr(line, "muted") || containsStr(line, "buzzing") {
+			t.Errorf("did not expect muted/buzz coaching when flag is off, got %q", line)
+		}
+	}
+	if len(spoken) == 0 || !containsStr(spoken[0], "Hold it steady") {
+		t.Errorf("expected normal streak coaching ('Hold it steady') to still fire, got %v", spoken)
 	}
 }
 

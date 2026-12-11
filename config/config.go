@@ -12,10 +12,11 @@ import (
 
 // FeatureAvailability tracks which external integrations have credentials configured.
 type FeatureAvailability struct {
-	LiveKit bool `json:"livekit"`
-	STT     bool `json:"stt"`
-	TTS     bool `json:"tts"`
-	LLM     bool `json:"llm"`
+	LiveKit              bool `json:"livekit"`
+	STT                  bool `json:"stt"`
+	TTS                  bool `json:"tts"`
+	LLM                  bool `json:"llm"`
+	PerStringDiagnostics bool `json:"per_string_diagnostics"`
 }
 
 // Config holds the environment variables and degraded-mode feature flags.
@@ -46,6 +47,8 @@ type Config struct {
 	TTSQueueCap int
 	// LLMTimeout is the per-turn timeout for slow-path LLM calls. Default: 5s.
 	LLMTimeout time.Duration
+	// PerStringDiagnostics enables experimental per-string muted/buzz detection. Default: false.
+	PerStringDiagnostics bool
 }
 
 // Load verifies and loads required configuration variables from a .env file and environment
@@ -99,6 +102,10 @@ func Load() *Config {
 	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LLM_TIMEOUT_MS"))); err == nil && v > 0 {
 		llmTimeout = time.Duration(v) * time.Millisecond
 	}
+	perString := false
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("PER_STRING_DIAGNOSTICS"))); v == "true" || v == "1" {
+		perString = true
+	}
 
 	lkURL := strings.TrimSpace(os.Getenv("LIVEKIT_URL"))
 	lkKey := strings.TrimSpace(os.Getenv("LIVEKIT_API_KEY"))
@@ -108,10 +115,11 @@ func Load() *Config {
 	groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
 
 	features := FeatureAvailability{
-		LiveKit: lkURL != "" && lkKey != "" && lkSecret != "",
-		STT:     dgKey != "",
-		TTS:     ttsKey != "" && dgKey != "",
-		LLM:     groqKey != "",
+		LiveKit:              lkURL != "" && lkKey != "" && lkSecret != "",
+		STT:                  dgKey != "",
+		TTS:                  ttsKey != "" && dgKey != "",
+		LLM:                  groqKey != "",
+		PerStringDiagnostics: perString,
 	}
 
 	return &Config{
@@ -129,5 +137,6 @@ func Load() *Config {
 		DataChannelQueueCap:  dcQueueCap,
 		TTSQueueCap:          ttsQueueCap,
 		LLMTimeout:           llmTimeout,
+		PerStringDiagnostics: perString,
 	}
 }

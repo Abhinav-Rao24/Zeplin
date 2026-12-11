@@ -102,15 +102,16 @@ type Orchestrator struct {
 	sessions map[string]*LessonSession // keyed by participant identity
 
 	// Dedicated fast/slow/TTS queues and lifecycle
-	fastCh             chan fastTask
-	slowCh             chan llmTask
-	ttsQueue           *dsp.DropOldestQueue[ttsItem]
-	lastSessionID      string
-	uiSeq              atomic.Uint64
-	llmTimeout         time.Duration
-	droppedLateReplies atomic.Int64
-	ctx                context.Context
-	cancel             context.CancelFunc
+	fastCh               chan fastTask
+	slowCh               chan llmTask
+	ttsQueue             *dsp.DropOldestQueue[ttsItem]
+	lastSessionID        string
+	uiSeq                atomic.Uint64
+	llmTimeout           time.Duration
+	perStringDiagnostics bool
+	droppedLateReplies   atomic.Int64
+	ctx                  context.Context
+	cancel               context.CancelFunc
 
 	// OnInterrupt is invoked when a genuine physical strum arrives while the agent is speaking
 	OnInterrupt func(sessionID string)
@@ -223,6 +224,20 @@ func (o *Orchestrator) SetLLMTimeout(d time.Duration) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.llmTimeout = d
+}
+
+// SetPerStringDiagnostics enables or disables experimental per-string muted/buzz detection.
+func (o *Orchestrator) SetPerStringDiagnostics(enabled bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.perStringDiagnostics = enabled
+}
+
+// PerStringDiagnostics returns whether experimental per-string diagnostics are enabled.
+func (o *Orchestrator) PerStringDiagnostics() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.perStringDiagnostics
 }
 
 // DroppedLateReplies returns the number of LLM replies dropped because they exceeded llmTimeout.
@@ -633,7 +648,10 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	log.Printf("[Orchestrator] Chord: detected=%q target=%q bass=%s conf=%.2f inv=%v onset=%dms",
 		evt.DetectedChord, target, evt.BassNote, evt.Confidence, evt.Inversion, onsetMs)
 
-	mutedIssues, buzzIssues := diagnoseStrings(evt, targetDef)
+	var mutedIssues, buzzIssues []int
+	if o.PerStringDiagnostics() {
+		mutedIssues, buzzIssues = diagnoseStrings(evt, targetDef)
+	}
 
 	// ── Telemetry Recording (Milestone 3) ─────────────────────────────────
 	// Always record detected strum telemetry so recent strums are tracked accurately
@@ -1130,17 +1148,19 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 		targetFrets = append([]int(nil), targetDef.OpenStringFingering...)
 	}
 	seq := o.uiSeq.Add(1)
+	perStringEnabled := o.PerStringDiagnostics()
 	update := dsp.UIStateUpdate{
-		Version:       dsp.ChordEventVersion,
-		EventID:       fmt.Sprintf("ui_%d", seq),
-		Event:         "lesson_state_update",
-		TargetChord:   activeTarget,
-		TargetFrets:   targetFrets,
-		CurrentStreak: sess.SuccessStreak,
-		FeedbackText:  feedback,
-		StringStatus:  make([]string, 6),
-		Transition:    tr,
-		AnchorFingers: anchors,
+		Version:               dsp.ChordEventVersion,
+		EventID:               fmt.Sprintf("ui_%d", seq),
+		Event:                 "lesson_state_update",
+		TargetChord:           activeTarget,
+		TargetFrets:           targetFrets,
+		CurrentStreak:         sess.SuccessStreak,
+		FeedbackText:          feedback,
+		StringStatus:          make([]string, 6),
+		Transition:            tr,
+		AnchorFingers:         anchors,
+		ExperimentalPerString: perStringEnabled,
 	}
 	for i := 0; i < 6; i++ {
 		if targetDef != nil && containsInt(targetDef.MutedStrings, i) {
@@ -1149,15 +1169,17 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 			update.StringStatus[i] = "ok"
 		}
 	}
-	mutedIssues, buzzIssues := diagnoseStrings(evt, targetDef)
-	for _, mutedIdx := range mutedIssues {
-		if mutedIdx >= 0 && mutedIdx < 6 {
-			update.StringStatus[mutedIdx] = "muted"
+	if perStringEnabled {
+		mutedIssues, buzzIssues := diagnoseStrings(evt, targetDef)
+		for _, mutedIdx := range mutedIssues {
+			if mutedIdx >= 0 && mutedIdx < 6 {
+				update.StringStatus[mutedIdx] = "muted"
+			}
 		}
-	}
-	for _, buzzIdx := range buzzIssues {
-		if buzzIdx >= 0 && buzzIdx < 6 {
-			update.StringStatus[buzzIdx] = "buzz"
+		for _, buzzIdx := range buzzIssues {
+			if buzzIdx >= 0 && buzzIdx < 6 {
+				update.StringStatus[buzzIdx] = "buzz"
+			}
 		}
 	}
 	o.publisher(update)

@@ -13,6 +13,7 @@ export interface FeatureAvailability {
   stt: boolean;
   tts: boolean;
   llm: boolean;
+  per_string_diagnostics?: boolean;
 }
 
 export interface GuitarAudioState {
@@ -28,6 +29,7 @@ export interface GuitarAudioState {
   stringStatus: string[];
   anchorFingers: AnchorFinger[];
   features: FeatureAvailability;
+  experimentalPerString: boolean;
 }
 
 export function useGuitarAudio() {
@@ -43,7 +45,8 @@ export function useGuitarAudio() {
     userSpeech: '',
     stringStatus: ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'],
     anchorFingers: [],
-    features: { livekit: true, stt: true, tts: true, llm: true },
+    features: { livekit: true, stt: true, tts: true, llm: true, per_string_diagnostics: false },
+    experimentalPerString: false,
   });
 
   useEffect(() => {
@@ -51,7 +54,11 @@ export function useGuitarAudio() {
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (data?.features) {
-          setState((prev) => ({ ...prev, features: data.features }));
+          setState((prev) => ({
+            ...prev,
+            features: data.features,
+            experimentalPerString: Boolean(data.features.per_string_diagnostics),
+          }));
         }
       })
       .catch(() => {});
@@ -229,6 +236,7 @@ export function useGuitarAudio() {
                 feedbackText: fb || prev.feedbackText,
                 stringStatus: msg.string_status || prev.stringStatus,
                 anchorFingers: msg.anchor_fingers || [],
+                experimentalPerString: msg.experimental_per_string ?? prev.experimentalPerString,
                 agentState: fb ? 'speaking' : 'listening',
               }));
 

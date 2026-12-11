@@ -214,6 +214,16 @@ export default function ZeplinLessonPage() {
             anchorFingers={state.anchorFingers}
             isBlank={!chordData}
           />
+          {state.experimentalPerString &&
+            (state.stringStatus.includes('buzz') ||
+              state.feedbackText.includes('muted') ||
+              state.feedbackText.includes('buzzing')) && (
+              <div className="mt-2 flex justify-end">
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-950/60 text-amber-300 border border-amber-500/40">
+                  experimental
+                </span>
+              </div>
+            )}
         </div>
 
         {/* ── 4. MIC CONTROL & LIVE LISTENING BAR ─────────────────────── */}

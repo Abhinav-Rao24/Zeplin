@@ -20,8 +20,15 @@ import (
 //go:embed all:client
 var clientFS embed.FS
 
+//go:embed client/worklet/guitar-dsp-processor.js
+var workletScript []byte
+
 func main() {
 	log.Println("Starting Zeplin Guitar Co-Pilot...")
+	if len(workletScript) == 0 {
+		log.Fatal("Embedded AudioWorklet client/worklet/guitar-dsp-processor.js is empty")
+	}
+	log.Printf("Embedded AudioWorklet verified (%d bytes)", len(workletScript))
 
 	// ── Configuration ─────────────────────────────────────────────────────
 	cfg := config.Load()

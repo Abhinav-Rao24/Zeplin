@@ -56,3 +56,29 @@ On annotation frames where exactly one string sounded:
 | `MutedRelativeEnergyRatio` | `0.1200` | `0.0040` | 5th percentile of `B_energy / max_active_energy` on clean quiet-B strums |
 | `BuzzHarmonicRatioThreshold` | `0.2500` | `0.1790` | Minimum 5th percentile harmonic-to-broadband ratio across clean single strings |
 | `BuzzBroadbandThreshold` | `0.0800` | `0.9912` | Median 95th percentile broadband energy across clean single strings |
+
+## 6. Learned Per-Chord String Baseline Evaluation (PROMPT 8)
+
+- **B-string quietest frames within the 8 open chords:** 4832
+- **B-string wrongly flagged muted by learned p5 baseline:** 698 (**14.45%** false-positive rate, vs. **25.54%** with old rule)
+- **Genuinely omitted/muted sounding strings in the 8 chords:** 40946 frames
+- **Genuinely omitted/muted strings caught below p5 baseline:** 8969 (**21.90%** true-positive rate)
+
+### Per-Chord Sounding String p5 / p50 Relative Energy Baseline
+
+| Chord | low E (p5/p50) | A (p5/p50) | D (p5/p50) | G (p5/p50) | B (p5/p50) | high e (p5/p50) |
+|---|---|---|---|---|---|---|
+| `C_Major` | — | 0.0403 / 0.2246 (n=3281) | 0.0252 / 0.2791 (n=4430) | 0.0310 / 0.2548 (n=5141) | 0.0068 / 0.1059 (n=4611) | 0.0036 / 0.0840 (n=2686) |
+| `G_Major` | 0.0174 / 0.1479 (n=4774) | 0.0344 / 0.2334 (n=2836) | 0.0349 / 0.1750 (n=5751) | 0.0157 / 0.1695 (n=5941) | 0.0075 / 0.1246 (n=5034) | 0.0067 / 0.1056 (n=2131) |
+| `D_Major` | — | — | 0.0365 / 0.4034 (n=4123) | 0.0267 / 0.2182 (n=4301) | 0.0094 / 0.1340 (n=4285) | 0.0074 / 0.1244 (n=1987) |
+| `E_Minor` | 0.0038 / 0.0700 (n=1976) | 0.0203 / 0.1881 (n=2033) | 0.0336 / 0.2450 (n=2372) | 0.0230 / 0.1872 (n=2525) | 0.0087 / 0.1266 (n=2215) | 0.0043 / 0.0956 (n=1011) |
+| `A_Minor` | — | 0.0892 / 0.4277 (n=1032) | 0.0339 / 0.1256 (n=1503) | 0.0258 / 0.2323 (n=1541) | 0.0131 / 0.1369 (n=1409) | 0.0065 / 0.0650 (n=720) |
+| `E_Major` | 0.0080 / 0.0702 (n=6421) | 0.0304 / 0.1660 (n=6639) | 0.0557 / 0.2315 (n=7117) | 0.0247 / 0.2048 (n=6502) | 0.0167 / 0.1590 (n=5684) | 0.0078 / 0.1050 (n=4197) |
+| `A_Major` | — | 0.0501 / 0.3408 (n=3497) | 0.0346 / 0.1721 (n=5109) | 0.0141 / 0.1499 (n=5052) | 0.0075 / 0.0641 (n=3755) | 0.0040 / 0.0954 (n=2467) |
+| `D_Minor` | — | — | 0.0388 / 0.4769 (n=2479) | 0.0199 / 0.1545 (n=2478) | 0.0074 / 0.1215 (n=2512) | 0.0064 / 0.1267 (n=1281) |
+
+## 7. Per-String Harmonic Decay Feature (150–300 ms vs. 20–150 ms After Onset)
+
+- **Ringing notes** (`dur >= 400ms` & `hex_decay >= 0.25`, N=9750): mono decay ratio p10=`0.2869`, p25=`0.4390`, p50=`0.6196`, p75=`0.7969`, p90=`1.1266`
+- **Fast-decaying / dead notes** (`dur <= 180ms` or `hex_decay < 0.10`, N=17810): mono decay ratio p10=`0.0185`, p25=`0.0756`, p50=`0.3699`, p75=`1.0888`, p90=`2.7102`
+- **ROC AUC (ringing vs. dead/short on mono mic):** `0.6079`

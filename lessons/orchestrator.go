@@ -1240,15 +1240,17 @@ func diagnoseStrings(evt dsp.ChordEvent, def *ChordDef) (muted []int, buzzing []
 	}
 
 	var maxActiveEnergy float64
+	var totalSoundingEnergy float64
 	for i := 0; i < 6; i++ {
 		if def.OpenStringFingering[i] < 0 {
 			continue
 		}
+		totalSoundingEnergy += evt.StringBandEnergy[i]
 		if evt.StringBandEnergy[i] > maxActiveEnergy {
 			maxActiveEnergy = evt.StringBandEnergy[i]
 		}
 	}
-	if maxActiveEnergy < MinActiveStringEnergy {
+	if maxActiveEnergy < MinActiveStringEnergy || totalSoundingEnergy <= 0 {
 		return nil, nil
 	}
 
@@ -1260,7 +1262,13 @@ func diagnoseStrings(evt dsp.ChordEvent, def *ChordDef) (muted []int, buzzing []
 		buzzR := evt.StringBuzzRatio[i]
 		bbE := evt.StringBroadbandEnergy[i]
 
-		if bandE < MutedRelativeEnergyRatio*maxActiveEnergy && bandE < MutedAbsEnergyThreshold {
+		isMuted := false
+		if p5, ok := chordStringBaselineP5(def.Name, i); ok {
+			isMuted = (bandE / totalSoundingEnergy) < p5
+		} else {
+			isMuted = bandE < MutedRelativeEnergyRatio*maxActiveEnergy && bandE < MutedAbsEnergyThreshold
+		}
+		if isMuted {
 			muted = append(muted, i)
 			continue
 		}

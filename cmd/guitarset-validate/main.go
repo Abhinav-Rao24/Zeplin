@@ -35,10 +35,73 @@ const (
 	curBuzzBroadbandThreshold = 0.08
 )
 
+var openChordFingerings = map[string][6]int{
+	"C_Major": {-1, 3, 2, 0, 1, 0},
+	"G_Major": {3, 2, 0, 0, 3, 3},
+	"D_Major": {-1, -1, 0, 2, 3, 2},
+	"E_Minor": {0, 2, 2, 0, 0, 0},
+	"A_Minor": {-1, 0, 2, 2, 1, 0},
+	"E_Major": {0, 2, 2, 1, 0, 0},
+	"A_Major": {-1, 0, 2, 2, 2, 0},
+	"D_Minor": {-1, -1, 0, 2, 3, 1},
+}
+
+var chordOrder = []string{
+	"C_Major", "G_Major", "D_Major", "E_Minor",
+	"A_Minor", "E_Major", "A_Major", "D_Minor",
+}
+
+var jamsChordMap = map[string]string{
+	"C:maj": "C_Major", "C:maj/1": "C_Major",
+	"G:maj": "G_Major", "G:maj/1": "G_Major",
+	"D:maj": "D_Major", "D:maj/1": "D_Major",
+	"E:min": "E_Minor", "E:min/1": "E_Minor",
+	"A:min": "A_Minor", "A:min/1": "A_Minor",
+	"E:maj": "E_Major", "E:maj/1": "E_Major",
+	"A:maj": "A_Major", "A:maj/1": "A_Major",
+	"D:min": "D_Minor", "D:min/1": "D_Minor",
+}
+
 type noteEvent struct {
 	Time     float64 `json:"time"`
 	Duration float64 `json:"duration"`
 	Value    float64 `json:"value"`
+}
+
+type chordSegment struct {
+	Time     float64 `json:"time"`
+	Duration float64 `json:"duration"`
+	Value    string  `json:"value"`
+}
+
+type stringBaseline struct {
+	String   int     `json:"string"`
+	Sounding bool    `json:"sounding"`
+	N        int     `json:"n"`
+	P5       float64 `json:"p5"`
+	P10      float64 `json:"p10"`
+	P25      float64 `json:"p25"`
+	P50      float64 `json:"p50"`
+	P75      float64 `json:"p75"`
+	P90      float64 `json:"p90"`
+	P95      float64 `json:"p95"`
+}
+
+type chordBaseline struct {
+	Chord   string            `json:"chord"`
+	Strings [6]stringBaseline `json:"strings"`
+}
+
+type baselineTable struct {
+	Source   string                   `json:"source"`
+	Excerpts int                      `json:"excerpts"`
+	Chords   map[string]chordBaseline `json:"chords"`
+}
+
+type chordRelSample struct {
+	chord string
+	str   int
+	rel   float64
 }
 
 type jamsAnnotation struct {
@@ -91,6 +154,18 @@ func main() {
 	var bStringMultiEnergies []float64
 	var bStringMultiRelRatios []float64
 
+	// Learned baseline accumulators: chord -> string -> []relEnergy
+	chordRelDist := make(map[string][6][]float64)
+	for _, c := range chordOrder {
+		chordRelDist[c] = [6][]float64{}
+	}
+	var bQuietChordSamples []chordRelSample
+	var omittedStringSamples []chordRelSample
+
+	// Harmonic decay (150-300ms vs 20-150ms) accumulators
+	var ringingDecay []float64
+	var deadDecay []float64
+
 	var allLagSamples []int
 	excerptsProcessed := 0
 
@@ -105,7 +180,7 @@ func main() {
 			continue
 		}
 
-		notesByString, err := parseJAMSNotes(f)
+		notesByString, chordSegs, err := parseJAMS(f)
 		if err != nil {
 			log.Printf("skip %s: %v", stem, err)
 			continue
@@ -259,6 +334,90 @@ func main() {
 					}
 				}
 			}
+
+			// 5. Learned baseline collection for the 8 open chords
+			activeChord := ""
+			for _, cs := range chordSegs {
+				if tSec >= cs.Time && tSec <= cs.Time+cs.Duration {
+					if mapped, ok := jamsChordMap[cs.Value]; ok {
+						activeChord = mapped
+					}
+					break
+				}
+			}
+			if activeChord != "" {
+				fingering := openChordFingerings[activeChord]
+				soundingActive := 0
+				var totalChordBandE float64
+				for s := 0; s < 6; s++ {
+					if fingering[s] >= 0 {
+						totalChordBandE += bandE[s]
+						if frets[s] >= 0 && hexNorm[s] > 0.01 {
+							soundingActive++
+						}
+					}
+				}
+				if soundingActive >= 3 && totalChordBandE >= curMinActiveStringEnergy {
+					dist := chordRelDist[activeChord]
+					for s := 0; s < 6; s++ {
+						if fingering[s] < 0 {
+							continue
+						}
+						rel := bandE[s] / totalChordBandE
+						if frets[s] >= 0 && hexNorm[s] > 0.01 {
+							dist[s] = append(dist[s], rel)
+						} else if frets[s] < 0 && hexNorm[s] < 0.005 {
+							omittedStringSamples = append(omittedStringSamples, chordRelSample{
+								chord: activeChord,
+								str:   s,
+								rel:   rel,
+							})
+						}
+					}
+					chordRelDist[activeChord] = dist
+
+					// Check if B string (index 4) is a sounding string of this chord and quietest in hex
+					if fingering[4] >= 0 && frets[4] >= 0 && hexNorm[4] > 0.01 {
+						bQuietest := true
+						for _, s := range activeStrings {
+							if s != 4 && hexNorm[s] < hexNorm[4] {
+								bQuietest = false
+								break
+							}
+						}
+						if bQuietest {
+							bQuietChordSamples = append(bQuietChordSamples, chordRelSample{
+								chord: activeChord,
+								str:   4,
+								rel:   bandE[4] / totalChordBandE,
+							})
+						}
+					}
+				}
+			}
+		}
+
+		// 6. Harmonic decay over 150-300 ms after note onset
+		for s := 0; s < 6; s++ {
+			for _, n := range notesByString[s] {
+				fret := int(math.Round(n.Value)) - openStringMIDI[s]
+				if fret < 0 {
+					fret = 0
+				}
+				tuningCents := (n.Value - math.Round(n.Value)) * 100.0
+				hEarly, hexEarly, cntEarly := windowHarmonicAndHex(mono48, hex48[s], lag, s, fret, tuningCents, n.Time+0.02, n.Time+0.15)
+				hLate, hexLate, cntLate := windowHarmonicAndHex(mono48, hex48[s], lag, s, fret, tuningCents, n.Time+0.15, n.Time+0.30)
+				if cntEarly == 0 || cntLate == 0 || hexEarly < 1e-6 || hEarly < 1e-6 {
+					continue
+				}
+				monoRatio := hLate / hEarly
+				hexRatio := hexLate / hexEarly
+				if n.Duration >= 0.40 && hexRatio >= 0.25 {
+					ringingDecay = append(ringingDecay, monoRatio)
+				} else if n.Duration <= 0.18 || hexRatio < 0.10 {
+					deadDecay = append(deadDecay, monoRatio)
+				}
+			}
 		}
 
 		excerptsProcessed++
@@ -266,6 +425,17 @@ func main() {
 			fmt.Printf("Processed %d/180 comping excerpts...\n", excerptsProcessed)
 		}
 	}
+
+	baseline := buildBaselineTable(excerptsProcessed, chordRelDist)
+	baselineBytes, err := json.MarshalIndent(baseline, "", "  ")
+	if err != nil {
+		log.Fatalf("marshal baseline: %v", err)
+	}
+	baselinePath := filepath.Join("lessons", "chord_string_baseline.json")
+	if err := os.WriteFile(baselinePath, append(baselineBytes, '\n'), 0644); err != nil {
+		log.Fatalf("write %s: %v", baselinePath, err)
+	}
+	fmt.Printf("Wrote %s\n", baselinePath)
 
 	report := buildMarkdownReport(
 		excerptsProcessed,
@@ -275,6 +445,8 @@ func main() {
 		singleEnergies, singleBuzzRatios, singleBroadband,
 		bStringQuietestCount, bStringFalseMutedCount,
 		bStringMultiEnergies, bStringMultiRelRatios,
+		baseline, bQuietChordSamples, omittedStringSamples,
+		ringingDecay, deadDecay,
 	)
 
 	if err := os.MkdirAll("docs", 0755); err != nil {
@@ -287,6 +459,40 @@ func main() {
 	fmt.Printf("Wrote %s (%d excerpts processed)\n", outPath, excerptsProcessed)
 }
 
+func buildBaselineTable(excerpts int, chordRelDist map[string][6][]float64) baselineTable {
+	tbl := baselineTable{
+		Source:   "GuitarSet Zenodo 3371780 (180 comping excerpts)",
+		Excerpts: excerpts,
+		Chords:   make(map[string]chordBaseline, len(chordOrder)),
+	}
+	for _, chord := range chordOrder {
+		fingering := openChordFingerings[chord]
+		cb := chordBaseline{Chord: chord}
+		dist := chordRelDist[chord]
+		for s := 0; s < 6; s++ {
+			sb := stringBaseline{
+				String:   s,
+				Sounding: fingering[s] >= 0,
+			}
+			if sb.Sounding && len(dist[s]) > 0 {
+				vals := append([]float64(nil), dist[s]...)
+				sort.Float64s(vals)
+				sb.N = len(vals)
+				sb.P5 = percentile(vals, 0.05)
+				sb.P10 = percentile(vals, 0.10)
+				sb.P25 = percentile(vals, 0.25)
+				sb.P50 = percentile(vals, 0.50)
+				sb.P75 = percentile(vals, 0.75)
+				sb.P90 = percentile(vals, 0.90)
+				sb.P95 = percentile(vals, 0.95)
+			}
+			cb.Strings[s] = sb
+		}
+		tbl.Chords[chord] = cb
+	}
+	return tbl
+}
+
 func buildMarkdownReport(
 	excerpts int,
 	lags []int,
@@ -295,6 +501,10 @@ func buildMarkdownReport(
 	singleE, singleBuzz, singleBB [6][]float64,
 	bQuietCount, bFalseMuted int,
 	bMultiE, bMultiRel []float64,
+	baseline baselineTable,
+	bQuietChordSamples []chordRelSample,
+	omittedSamples []chordRelSample,
+	ringingDecay, deadDecay []float64,
 ) string {
 	var sb strings.Builder
 	sb.WriteString("# GuitarSet Band Math Validation\n\n")
@@ -418,7 +628,68 @@ func buildMarkdownReport(
 	sb.WriteString(fmt.Sprintf("| `MutedAbsEnergyThreshold` | `%.4f` | `%.4f` | Min(5th pct single-string energy, 5th pct quietest-B strum energy) |\n", curMutedAbsThreshold, propMutedAbs))
 	sb.WriteString(fmt.Sprintf("| `MutedRelativeEnergyRatio` | `%.4f` | `%.4f` | 5th percentile of `B_energy / max_active_energy` on clean quiet-B strums |\n", curMutedRelativeRatio, propMutedRel))
 	sb.WriteString(fmt.Sprintf("| `BuzzHarmonicRatioThreshold` | `%.4f` | `%.4f` | Minimum 5th percentile harmonic-to-broadband ratio across clean single strings |\n", curBuzzHarmonicRatio, propBuzzRatio))
-	sb.WriteString(fmt.Sprintf("| `BuzzBroadbandThreshold` | `%.4f` | `%.4f` | Median 95th percentile broadband energy across clean single strings |\n", curBuzzBroadbandThreshold, propBB))
+	sb.WriteString(fmt.Sprintf("| `BuzzBroadbandThreshold` | `%.4f` | `%.4f` | Median 95th percentile broadband energy across clean single strings |\n\n", curBuzzBroadbandThreshold, propBB))
+
+	// 6. Learned Baseline Evaluation (B-string FPR & Muted TPR)
+	sb.WriteString("## 6. Learned Per-Chord String Baseline Evaluation (PROMPT 8)\n\n")
+	bBaselineFalse := 0
+	for _, sample := range bQuietChordSamples {
+		p5 := baseline.Chords[sample.chord].Strings[sample.str].P5
+		if sample.rel < p5 {
+			bBaselineFalse++
+		}
+	}
+	bBaselineFPR := 0.0
+	if len(bQuietChordSamples) > 0 {
+		bBaselineFPR = float64(bBaselineFalse) / float64(len(bQuietChordSamples)) * 100.0
+	}
+
+	omittedCaught := 0
+	for _, sample := range omittedSamples {
+		p5 := baseline.Chords[sample.chord].Strings[sample.str].P5
+		if sample.rel < p5 {
+			omittedCaught++
+		}
+	}
+	omittedTPR := 0.0
+	if len(omittedSamples) > 0 {
+		omittedTPR = float64(omittedCaught) / float64(len(omittedSamples)) * 100.0
+	}
+
+	sb.WriteString(fmt.Sprintf("- **B-string quietest frames within the 8 open chords:** %d\n", len(bQuietChordSamples)))
+	sb.WriteString(fmt.Sprintf("- **B-string wrongly flagged muted by learned p5 baseline:** %d (**%.2f%%** false-positive rate, vs. **%.2f%%** with old rule)\n", bBaselineFalse, bBaselineFPR, bFalseRate))
+	sb.WriteString(fmt.Sprintf("- **Genuinely omitted/muted sounding strings in the 8 chords:** %d frames\n", len(omittedSamples)))
+	sb.WriteString(fmt.Sprintf("- **Genuinely omitted/muted strings caught below p5 baseline:** %d (**%.2f%%** true-positive rate)\n\n", omittedCaught, omittedTPR))
+
+	sb.WriteString("### Per-Chord Sounding String p5 / p50 Relative Energy Baseline\n\n")
+	sb.WriteString("| Chord | low E (p5/p50) | A (p5/p50) | D (p5/p50) | G (p5/p50) | B (p5/p50) | high e (p5/p50) |\n")
+	sb.WriteString("|---|---|---|---|---|---|---|\n")
+	for _, chord := range chordOrder {
+		cb := baseline.Chords[chord]
+		var cols [6]string
+		for s := 0; s < 6; s++ {
+			st := cb.Strings[s]
+			if !st.Sounding {
+				cols[s] = "—"
+			} else {
+				cols[s] = fmt.Sprintf("%.4f / %.4f (n=%d)", st.P5, st.P50, st.N)
+			}
+		}
+		sb.WriteString(fmt.Sprintf("| `%s` | %s | %s | %s | %s | %s | %s |\n",
+			chord, cols[0], cols[1], cols[2], cols[3], cols[4], cols[5]))
+	}
+	sb.WriteString("\n")
+
+	// 7. Harmonic decay feature (150-300 ms after onset)
+	sb.WriteString("## 7. Per-String Harmonic Decay Feature (150–300 ms vs. 20–150 ms After Onset)\n\n")
+	sort.Float64s(ringingDecay)
+	sort.Float64s(deadDecay)
+	auc := computeAUROC(ringingDecay, deadDecay)
+	sb.WriteString(fmt.Sprintf("- **Ringing notes** (`dur >= 400ms` & `hex_decay >= 0.25`, N=%d): mono decay ratio p10=`%.4f`, p25=`%.4f`, p50=`%.4f`, p75=`%.4f`, p90=`%.4f`\n",
+		len(ringingDecay), percentile(ringingDecay, 0.10), percentile(ringingDecay, 0.25), percentile(ringingDecay, 0.50), percentile(ringingDecay, 0.75), percentile(ringingDecay, 0.90)))
+	sb.WriteString(fmt.Sprintf("- **Fast-decaying / dead notes** (`dur <= 180ms` or `hex_decay < 0.10`, N=%d): mono decay ratio p10=`%.4f`, p25=`%.4f`, p50=`%.4f`, p75=`%.4f`, p90=`%.4f`\n",
+		len(deadDecay), percentile(deadDecay, 0.10), percentile(deadDecay, 0.25), percentile(deadDecay, 0.50), percentile(deadDecay, 0.75), percentile(deadDecay, 0.90)))
+	sb.WriteString(fmt.Sprintf("- **ROC AUC (ringing vs. dead/short on mono mic):** `%.4f`\n", auc))
 
 	return sb.String()
 }
@@ -431,31 +702,37 @@ func indexZip(files []*zip.File) map[string]*zip.File {
 	return m
 }
 
-func parseJAMSNotes(f *zip.File) ([6][]noteEvent, error) {
+func parseJAMS(f *zip.File) ([6][]noteEvent, []chordSegment, error) {
 	var out [6][]noteEvent
+	var chords []chordSegment
 	rc, err := f.Open()
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	defer rc.Close()
 	var jf jamsFile
 	if err := json.NewDecoder(rc).Decode(&jf); err != nil {
-		return out, err
+		return out, nil, err
 	}
 	for _, a := range jf.Annotations {
-		if a.Namespace != "note_midi" {
-			continue
-		}
-		var idx int
-		if _, err := fmt.Sscanf(a.Metadata.DataSource, "%d", &idx); err != nil || idx < 0 || idx >= 6 {
-			continue
-		}
-		var notes []noteEvent
-		if err := json.Unmarshal(a.Data, &notes); err == nil {
-			out[idx] = notes
+		switch a.Namespace {
+		case "note_midi":
+			var idx int
+			if _, err := fmt.Sscanf(a.Metadata.DataSource, "%d", &idx); err != nil || idx < 0 || idx >= 6 {
+				continue
+			}
+			var notes []noteEvent
+			if err := json.Unmarshal(a.Data, &notes); err == nil {
+				out[idx] = notes
+			}
+		case "chord":
+			var segs []chordSegment
+			if err := json.Unmarshal(a.Data, &segs); err == nil {
+				chords = append(chords, segs...)
+			}
 		}
 	}
-	return out, nil
+	return out, chords, nil
 }
 
 func readWAVZip(f *zip.File) ([]int16, int, int, error) {
@@ -765,4 +1042,65 @@ func percentile(sorted []float64, p float64) float64 {
 	}
 	frac := idx - float64(lo)
 	return sorted[lo] + frac*(sorted[hi]-sorted[lo])
+}
+
+func windowHarmonicAndHex(mono []float64, hex []float64, lag, strIdx, fret int, tuningCents, startSec, endSec float64) (monoHarm, hexMeanSq float64, count int) {
+	binHz := float64(dstSampleRate) / float64(fftSize)
+	f0 := openStringFreqs[strIdx] * math.Pow(2, float64(fret)/12.0) * math.Pow(2, tuningCents/1200.0)
+
+	startCenter := int(math.Round(startSec * float64(dstSampleRate)))
+	endCenter := int(math.Round(endSec * float64(dstSampleRate)))
+	for c := startCenter; c <= endCenter; c += hopSize {
+		mStart := c - fftSize/2 + lag
+		hStart := c - fftSize/2
+		if mStart < 0 || mStart+fftSize > len(mono) || hStart < 0 || hStart+fftSize > len(hex) {
+			continue
+		}
+		mag := magnitudeSpectrum(mono[mStart : mStart+fftSize])
+		var hEnergy float64
+		for h := 1; h <= 4; h++ {
+			fh := f0 * float64(h)
+			if fh > 4000 {
+				break
+			}
+			hCenter := int(math.Round(fh / binHz))
+			hSpan := int(math.Round((fh * 0.05) / binHz))
+			if hSpan < 1 {
+				hSpan = 1
+			}
+			for i := hCenter - hSpan; i <= hCenter+hSpan; i++ {
+				if i >= 1 && i < len(mag) {
+					hEnergy += mag[i] * mag[i]
+				}
+			}
+		}
+		var hSumSq float64
+		for _, v := range hex[hStart : hStart+fftSize] {
+			hSumSq += v * v
+		}
+		monoHarm += hEnergy
+		hexMeanSq += hSumSq / float64(fftSize)
+		count++
+	}
+	if count > 0 {
+		monoHarm /= float64(count)
+		hexMeanSq /= float64(count)
+	}
+	return monoHarm, hexMeanSq, count
+}
+
+func computeAUROC(posSorted, neg []float64) float64 {
+	if len(posSorted) == 0 || len(neg) == 0 {
+		return 0.5
+	}
+	nPos := len(posSorted)
+	var wins float64
+	for _, n := range neg {
+		// first index where posSorted[idx] > n
+		gtIdx := sort.Search(nPos, func(i int) bool { return posSorted[i] > n })
+		// first index where posSorted[idx] >= n
+		geIdx := sort.Search(nPos, func(i int) bool { return posSorted[i] >= n })
+		wins += float64(nPos-gtIdx) + 0.5*float64(gtIdx-geIdx)
+	}
+	return wins / (float64(nPos) * float64(len(neg)))
 }

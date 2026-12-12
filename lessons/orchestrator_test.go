@@ -401,7 +401,7 @@ func TestMutedStringPhysicalDiagnosis(t *testing.T) {
 		DetectedChord: "G_Major",
 		Confidence:            0.81,
 		BassNote:              "G2",
-		StringBandEnergy:      []float64{0.19, 0.15, 0.15, 0.14, 0.006, 0.12},
+		StringBandEnergy:      []float64{0.19, 0.15, 0.15, 0.14, 0.004, 0.12},
 		StringBuzzRatio:       []float64{0.60, 0.57, 0.56, 0.54, 0.33, 0.50},
 		StringBroadbandEnergy: []float64{0.23, 0.20, 0.20, 0.18, 0.02, 0.16},
 	})

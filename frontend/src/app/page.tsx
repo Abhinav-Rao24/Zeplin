@@ -4,7 +4,7 @@ import React, { useEffect, useState, useCallback } from 'react';
 import { MicOff, ChevronDown } from 'lucide-react';
 import { ChordData, CHORD_LIBRARY, LESSON_SEQUENCE } from '@/lib/chords';
 import { HorizontalFretboard } from '@/components/HorizontalFretboard';
-import { useGuitarAudio } from '@/lib/useGuitarAudio';
+import { useGuitarAudio, DEV_AUDIO_FILE_MODE } from '@/lib/useGuitarAudio';
 
 const GUITAR_TIPS = [
   'Keep your thumb relaxed behind the neck — never grip like a baseball bat.',
@@ -70,8 +70,18 @@ function ListeningDots() {
 }
 
 export default function ZeplinLessonPage() {
-  const { state, isMicMuted, toggleMic, startSession, endSession } = useGuitarAudio();
+  const {
+    state,
+    isMicMuted,
+    toggleMic,
+    startSession,
+    endSession,
+    devAudioPlaying,
+    playAudioFile,
+    stopAudioFile,
+  } = useGuitarAudio();
   const [hasStarted, setHasStarted] = useState(false);
+  const [selectedDevFile, setSelectedDevFile] = useState<File | null>(null);
   const [tipIndex, setTipIndex] = useState(0);
   const [tipVisible, setTipVisible] = useState(true);
 
@@ -296,6 +306,67 @@ export default function ZeplinLessonPage() {
             {isSpeaking ? <SpeakingWave /> : <ListeningDots />}
           </div>
         </div>
+
+        {/* ── DEV-ONLY AUDIO FILE PLAYER (EXCLUDED FROM PROD BUILDS) ── */}
+        {DEV_AUDIO_FILE_MODE && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-6 w-full max-w-2xl rounded-2xl border border-amber-500/40 bg-[#06121a]/95 p-4 text-xs text-slate-200 shadow-lg"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 font-semibold uppercase tracking-wider text-[10px] border border-amber-500/40">
+                  Dev Audio File
+                </span>
+                <input
+                  type="file"
+                  accept=".wav,.ogg,audio/wav,audio/ogg"
+                  data-testid="dev-audio-file-input"
+                  onChange={(e) => setSelectedDevFile(e.target.files?.[0] ?? null)}
+                  className="text-xs text-slate-300 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:bg-[#0e2d3d] file:text-[#38bdf8] file:font-semibold hover:file:bg-[#143e52]"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="dev-audio-play-btn"
+                  disabled={!selectedDevFile}
+                  onClick={() => {
+                    if (selectedDevFile) {
+                      playAudioFile(selectedDevFile);
+                    }
+                  }}
+                  className="px-3 py-1 rounded-lg bg-[#38bdf8] text-[#03060a] font-bold disabled:opacity-40 hover:bg-[#7dd3fc] transition-colors"
+                >
+                  {devAudioPlaying ? 'Restart' : 'Play'}
+                </button>
+                {devAudioPlaying && (
+                  <button
+                    type="button"
+                    onClick={stopAudioFile}
+                    className="px-3 py-1 rounded-lg bg-red-950/80 text-red-300 border border-red-500/40 font-semibold hover:bg-red-900/80 transition-colors"
+                  >
+                    Stop
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-3 max-h-36 overflow-y-auto rounded-xl bg-[#02070b] border border-[#0d2a38] p-2 font-mono text-[11px]">
+              {state.devWorkletEvents.length === 0 ? (
+                <div className="text-slate-500">No worklet events emitted yet.</div>
+              ) : (
+                state.devWorkletEvents.map((ev) => (
+                  <div key={ev.id} className="flex items-center justify-between py-0.5 border-b border-[#0d1e2b]/60 last:border-b-0">
+                    <span className="text-slate-400">onset_ms={ev.onset_ms}</span>
+                    <span className="text-[#38bdf8] font-semibold">{ev.detected_chord}</span>
+                    <span className="text-slate-400">conf={ev.confidence.toFixed(2)}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
       </main>
 
       {/* ── 5. BOTTOM STATUS BAR / FOOTER ────────────────────────────── */}

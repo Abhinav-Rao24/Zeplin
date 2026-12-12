@@ -16,6 +16,18 @@ export interface FeatureAvailability {
   per_string_diagnostics?: boolean;
 }
 
+export const DEV_AUDIO_FILE_MODE =
+  process.env.NODE_ENV === 'development' &&
+  process.env.NEXT_PUBLIC_DEV_AUDIO_FILE === 'true';
+
+export interface DevWorkletEvent {
+  id: number;
+  onset_ms: number;
+  detected_chord: string;
+  confidence: number;
+  bass_note: string;
+}
+
 export interface GuitarAudioState {
   connected: boolean;
   agentState: 'disconnected' | 'listening' | 'thinking' | 'speaking';
@@ -30,6 +42,7 @@ export interface GuitarAudioState {
   anchorFingers: AnchorFinger[];
   features: FeatureAvailability;
   experimentalPerString: boolean;
+  devWorkletEvents: DevWorkletEvent[];
 }
 
 export function useGuitarAudio() {
@@ -47,6 +60,7 @@ export function useGuitarAudio() {
     anchorFingers: [],
     features: { livekit: true, stt: true, tts: true, llm: true, per_string_diagnostics: false },
     experimentalPerString: false,
+    devWorkletEvents: [],
   });
 
   useEffect(() => {
@@ -69,31 +83,44 @@ export function useGuitarAudio() {
   const dspNodeRef = useRef<AudioWorkletNode | null>(null);
   const localTrackRef = useRef<LiveKit.LocalAudioTrack | null>(null);
   const recognitionRef = useRef<{ stop: () => void } | null>(null);
+  const bufferSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const mediaDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const devEventSeqRef = useRef(0);
+  const [devAudioPlaying, setDevAudioPlaying] = useState(false);
 
   const startSession = useCallback(async () => {
     try {
-      // 1. Acquire raw mic via getUserMedia so the track stays alive the whole time.
-      //    echoCancellation and noiseSuppression MUST be false: WebRTC AEC treats
-      //    acoustic resonance, prolonged guitar sustain, and chords played through speakers as echo.
-      const micStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: true,
-          sampleRate: 48000,
-        },
-      });
+      // 1. AudioContext at 48kHz for local DSP chord recognition
+      const audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
+      audioCtxRef.current = audioCtx;
+      if (audioCtx.state === 'suspended') await audioCtx.resume();
+
+      let micStream: MediaStream | null = null;
+      if (DEV_AUDIO_FILE_MODE) {
+        // Dev-only audio file mode: replace microphone with MediaStreamAudioDestinationNode
+        const mediaDest = audioCtx.createMediaStreamDestination();
+        mediaDestRef.current = mediaDest;
+        micStream = mediaDest.stream;
+      } else {
+        // Acquire raw mic via getUserMedia so the track stays alive the whole time.
+        // echoCancellation and noiseSuppression MUST be false: WebRTC AEC treats
+        // acoustic resonance, prolonged guitar sustain, and chords played through speakers as echo.
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: true,
+            sampleRate: 48000,
+          },
+        });
+      }
+
       const rawTrack = micStream.getAudioTracks()[0];
       // Wrap in a LiveKit LocalAudioTrack (userProvidedTrack=true means LiveKit won't stop it)
       const localAudioTrack = new LiveKit.LocalAudioTrack(rawTrack, undefined, true);
       localTrackRef.current = localAudioTrack;
 
-      // 2. AudioContext at 48kHz for local DSP chord recognition
-      const audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: 'interactive' });
-      audioCtxRef.current = audioCtx;
-      if (audioCtx.state === 'suspended') await audioCtx.resume();
-
-      // 3. Feed the same mic stream to DSP worklet
+      // 2. Feed the audio graph into the DSP worklet
       try {
         await audioCtx.audioWorklet.addModule('/worklet/guitar-dsp-processor.js');
         const dspNode = new AudioWorkletNode(audioCtx, 'guitar-dsp-processor', {
@@ -103,12 +130,14 @@ export function useGuitarAudio() {
         });
         dspNodeRef.current = dspNode;
 
-        const source = audioCtx.createMediaStreamSource(micStream);
         // Connect through a zero-gain node to destination so Chrome's audio engine
         // continuously pulls processing quantums through the worklet
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
-        source.connect(dspNode);
+        if (!DEV_AUDIO_FILE_MODE) {
+          const source = audioCtx.createMediaStreamSource(micStream);
+          source.connect(dspNode);
+        }
         dspNode.connect(silentGain);
         silentGain.connect(audioCtx.destination);
 
@@ -117,12 +146,26 @@ export function useGuitarAudio() {
         dspNode.port.onmessage = (e) => {
           const msg = e.data;
           if (msg.event === 'chord_detected') {
-            console.log('[Guitar DSP] Chord detected:', msg.detected_chord, 'Confidence:', msg.confidence, 'Bass:', msg.bass_note);
+            console.log(
+              `[Guitar DSP] onset_ms=${msg.onset_ms} detected_chord=${msg.detected_chord} confidence=${Number(msg.confidence).toFixed(2)} bass=${msg.bass_note}`
+            );
             setState((prev) => ({
               ...prev,
               detectedChord: msg.detected_chord,
               confidence: msg.confidence,
               inversion: msg.inversion,
+              devWorkletEvents: DEV_AUDIO_FILE_MODE
+                ? [
+                    ...prev.devWorkletEvents,
+                    {
+                      id: ++devEventSeqRef.current,
+                      onset_ms: Number(msg.onset_ms) || 0,
+                      detected_chord: String(msg.detected_chord || ''),
+                      confidence: Number(msg.confidence) || 0,
+                      bass_note: String(msg.bass_note || ''),
+                    },
+                  ]
+                : prev.devWorkletEvents,
             }));
 
             // ── DataChannel Throttling ──────────────────────────────────────────
@@ -291,7 +334,60 @@ export function useGuitarAudio() {
     }
   }, []);
 
+  const stopAudioFile = useCallback(() => {
+    if (bufferSourceRef.current) {
+      try {
+        bufferSourceRef.current.stop();
+        bufferSourceRef.current.disconnect();
+      } catch {}
+      bufferSourceRef.current = null;
+    }
+    setDevAudioPlaying(false);
+  }, []);
+
+  const playAudioFile = useCallback(
+    async (file: File) => {
+      if (!DEV_AUDIO_FILE_MODE) return;
+      if (!audioCtxRef.current || !dspNodeRef.current) {
+        await startSession();
+      }
+      const audioCtx = audioCtxRef.current;
+      const dspNode = dspNodeRef.current;
+      if (!audioCtx || !dspNode) {
+        console.error('[DevAudio] AudioContext or DSP worklet not initialized');
+        return;
+      }
+      if (audioCtx.state === 'suspended') {
+        await audioCtx.resume();
+      }
+
+      stopAudioFile();
+      setState((prev) => ({ ...prev, devWorkletEvents: [] }));
+
+      const arrayBuf = await file.arrayBuffer();
+      const audioBuffer = await audioCtx.decodeAudioData(arrayBuf);
+      const bufSource = audioCtx.createBufferSource();
+      bufSource.buffer = audioBuffer;
+      bufSource.connect(dspNode);
+      if (mediaDestRef.current) {
+        bufSource.connect(mediaDestRef.current);
+      }
+      bufSource.onended = () => {
+        if (bufferSourceRef.current === bufSource) {
+          bufferSourceRef.current = null;
+          setDevAudioPlaying(false);
+        }
+      };
+      bufferSourceRef.current = bufSource;
+      setDevAudioPlaying(true);
+      bufSource.start(0);
+      console.log(`[DevAudio] Playing ${file.name} (${audioBuffer.duration.toFixed(2)}s @ ${audioBuffer.sampleRate}Hz)`);
+    },
+    [startSession, stopAudioFile]
+  );
+
   const endSession = useCallback(() => {
+    stopAudioFile();
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
@@ -421,5 +517,8 @@ export function useGuitarAudio() {
     changeTargetChord,
     playChordAudio,
     setState,
+    devAudioPlaying,
+    playAudioFile,
+    stopAudioFile,
   };
 }

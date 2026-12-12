@@ -3,5 +3,6 @@
 *.db*
 development_issues.md
 client/
+data/
 frontend/.next/
 frontend/node_modules/

@@ -1,6 +1,8 @@
 package transport
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Abhinav-Rao24/Zeplin/config"
+	"github.com/Abhinav-Rao24/Zeplin/lessons"
 	"github.com/Abhinav-Rao24/Zeplin/memory"
 	"github.com/livekit/protocol/auth"
 )
@@ -24,6 +27,9 @@ type HTTPServerConfig struct {
 	Features         config.FeatureAvailability
 	MissingKeys      []string
 	WorkletScript    []byte
+	// Orchestrator enables the local practice API (/api/session/*). It is
+	// optional: without it only the static client, token and summary routes run.
+	Orchestrator *lessons.Orchestrator
 }
 
 // ServeClient starts the embedded HTTP server, serving static frontend assets
@@ -33,13 +39,28 @@ type HTTPServerConfig struct {
 func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 	mux := http.NewServeMux()
 
-	// 0. Serve the AudioWorklet directly from embedded source memory
+	// 0. Serve the AudioWorklet directly from embedded source memory.
+	// The script is embedded, so an ETag over its bytes is stable for the life
+	// of the binary: a browser that already has this build revalidates with a
+	// 304 instead of downloading the processor again on every load, while a
+	// rebuilt binary gets a new ETag and is picked up immediately.
+	var workletETag string
+	if len(cfg.WorkletScript) > 0 {
+		sum := sha256.Sum256(cfg.WorkletScript)
+		workletETag = `"` + hex.EncodeToString(sum[:8]) + `"`
+	}
 	mux.HandleFunc("/worklet/guitar-dsp-processor.js", func(w http.ResponseWriter, r *http.Request) {
 		if len(cfg.WorkletScript) == 0 {
 			http.NotFound(w, r)
 			return
 		}
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("ETag", workletETag)
+		if match := r.Header.Get("If-None-Match"); match != "" && match == workletETag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		_, _ = w.Write(cfg.WorkletScript)
 	})
 
@@ -122,9 +143,15 @@ func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Content-Type", "application/json")
+		mode := "livekit"
+		if !cfg.Features.LiveKit {
+			mode = "local"
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"features":     cfg.Features,
 			"missing_keys": cfg.MissingKeys,
+			"mode":         mode,
+			"api_version":  3,
 		})
 	})
 
@@ -150,6 +177,12 @@ func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(summary)
 		})
+	}
+
+	// 4. Local practice API — the zero-key path. Registered whenever an
+	// orchestrator exists; it coexists with the LiveKit route above.
+	if cfg.Orchestrator != nil {
+		NewLocalAPI(cfg.Orchestrator, cfg.Store, cfg.Features).Register(mux)
 	}
 
 	addr := ":" + cfg.Port

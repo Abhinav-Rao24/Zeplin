@@ -419,7 +419,7 @@ func TestMutedStringPhysicalDiagnosis(t *testing.T) {
 	}
 
 	// Verify explicit physical feedback
-	expectedMsg := "Your B string is muted. Arch your fretting finger."
+	expectedMsg := "The B string is dropping out. Let it ring as loud as its neighbours."
 	if lastUpdate.FeedbackText != expectedMsg {
 		t.Errorf("Expected feedback %q, got %q", expectedMsg, lastUpdate.FeedbackText)
 	}
@@ -894,7 +894,9 @@ func TestFastPathUnblockedBy5sSlowLLM(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if count == 0 || !containsStr(lastFb, "G major") {
+	// The feedback policy names the chord to aim for (the session target), not
+	// the chord that was heard, so the line coaches the fix rather than the error.
+	if count == 0 || !containsStr(lastFb, "E minor") {
 		t.Fatalf("Expected immediate chord feedback on UIStateUpdate, got count=%d lastFb=%q", count, lastFb)
 	}
 

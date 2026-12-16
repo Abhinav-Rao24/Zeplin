@@ -91,6 +91,7 @@ func main() {
 		Features:         cfg.Features,
 		MissingKeys:      cfg.MissingKeys,
 		WorkletScript:    workletScript,
+		Orchestrator:     orchestrator,
 	}, getClientFS())
 	log.Printf("Client available at http://localhost:%s", cfg.HTTPPort)
 

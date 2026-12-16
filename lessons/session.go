@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Abhinav-Rao24/Zeplin/coach"
 	"github.com/Abhinav-Rao24/Zeplin/dsp"
 )
 
@@ -22,26 +23,26 @@ const (
 
 // LessonStep is one entry in the curriculum sequence.
 type LessonStep struct {
-	ID             int
-	Name           string
-	Exercise       Exercise
-	TargetChord    string   // primary chord (or first chord in a transition)
-	SecondChord    string   // second chord for ExerciseTransition; empty otherwise
-	RepsToAdvance  int      // consecutive clean strums needed to advance
+	ID            int
+	Name          string
+	Exercise      Exercise
+	TargetChord   string // primary chord (or first chord in a transition)
+	SecondChord   string // second chord for ExerciseTransition; empty otherwise
+	RepsToAdvance int    // consecutive clean strums needed to advance
 }
 
 // V1Curriculum defines the beginner lesson progression.
 var V1Curriculum = []LessonStep{
-	{ID: 1, Name: "E Minor — Introduction",    Exercise: ExerciseHoldChord,    TargetChord: "E_Minor", RepsToAdvance: 3},
-	{ID: 2, Name: "A Minor — Introduction",    Exercise: ExerciseHoldChord,    TargetChord: "A_Minor", RepsToAdvance: 3},
-	{ID: 3, Name: "Em → Am Transition",         Exercise: ExerciseTransition,   TargetChord: "E_Minor", SecondChord: "A_Minor", RepsToAdvance: 4},
-	{ID: 4, Name: "G Major — Introduction",     Exercise: ExerciseHoldChord,    TargetChord: "G_Major", RepsToAdvance: 3},
-	{ID: 5, Name: "C Major — Introduction",     Exercise: ExerciseHoldChord,    TargetChord: "C_Major", RepsToAdvance: 5},
-	{ID: 6, Name: "D Major — Introduction",     Exercise: ExerciseHoldChord,    TargetChord: "D_Major", RepsToAdvance: 3},
-	{ID: 7, Name: "E Major — Introduction",     Exercise: ExerciseHoldChord,    TargetChord: "E_Major", RepsToAdvance: 3},
-	{ID: 8, Name: "A Major — Introduction",     Exercise: ExerciseHoldChord,    TargetChord: "A_Major", RepsToAdvance: 3},
-	{ID: 9, Name: "D Minor — Introduction",     Exercise: ExerciseHoldChord,    TargetChord: "D_Minor", RepsToAdvance: 3},
-	{ID: 10, Name: "G → C → D Progression",    Exercise: ExerciseTransition,   TargetChord: "G_Major", SecondChord: "C_Major", RepsToAdvance: 5},
+	{ID: 1, Name: "E Minor — Introduction", Exercise: ExerciseHoldChord, TargetChord: "E_Minor", RepsToAdvance: 3},
+	{ID: 2, Name: "A Minor — Introduction", Exercise: ExerciseHoldChord, TargetChord: "A_Minor", RepsToAdvance: 3},
+	{ID: 3, Name: "Em → Am Transition", Exercise: ExerciseTransition, TargetChord: "E_Minor", SecondChord: "A_Minor", RepsToAdvance: 4},
+	{ID: 4, Name: "G Major — Introduction", Exercise: ExerciseHoldChord, TargetChord: "G_Major", RepsToAdvance: 3},
+	{ID: 5, Name: "C Major — Introduction", Exercise: ExerciseHoldChord, TargetChord: "C_Major", RepsToAdvance: 5},
+	{ID: 6, Name: "D Major — Introduction", Exercise: ExerciseHoldChord, TargetChord: "D_Major", RepsToAdvance: 3},
+	{ID: 7, Name: "E Major — Introduction", Exercise: ExerciseHoldChord, TargetChord: "E_Major", RepsToAdvance: 3},
+	{ID: 8, Name: "A Major — Introduction", Exercise: ExerciseHoldChord, TargetChord: "A_Major", RepsToAdvance: 3},
+	{ID: 9, Name: "D Minor — Introduction", Exercise: ExerciseHoldChord, TargetChord: "D_Minor", RepsToAdvance: 3},
+	{ID: 10, Name: "G → C → D Progression", Exercise: ExerciseTransition, TargetChord: "G_Major", SecondChord: "C_Major", RepsToAdvance: 5},
 }
 
 // MistakeType enumerates the categories of chord errors.
@@ -69,15 +70,15 @@ type StrumRecord struct {
 // LessonSession holds all runtime state for a single learning session.
 // It is NOT concurrency-safe on its own; the Orchestrator holds the mutex.
 type LessonSession struct {
-	SessionID    string
-	StudentName  string
-	StartedAt    time.Time
+	SessionID      string
+	StudentName    string
+	StartedAt      time.Time
 	lastGreetingAt time.Time
 
 	// Curriculum progress
-	CurriculumIdx int        // index into V1Curriculum
+	CurriculumIdx int // index into V1Curriculum
 	CurrentStep   LessonStep
-	SuccessStreak int        // consecutive clean strums on current chord
+	SuccessStreak int // consecutive clean strums on current chord
 	TotalStrums   int
 	TotalCorrect  int
 
@@ -112,6 +113,14 @@ type LessonSession struct {
 	// RecentStrums holds the rolling window of the last 5 strums for DSP-grounded tutoring
 	RecentStrums []StrumRecord
 
+	// Coaching policy state. The policy itself is stateless; these counters are
+	// the history it needs (spacing, escalation, quiet-after-clean).
+	StrumsSinceCue   int
+	CleanSinceCue    int
+	AttemptsThisKind int
+	LastErrorKind    coach.Kind
+	LastCue          *dsp.CoachLine
+
 	// TuningOffsetCents is the measured offset at session start (±cents from A=440)
 	TuningOffsetCents float64
 	TuningCalibrated  bool
@@ -129,6 +138,7 @@ func NewLessonSession(sessionID, studentName string) *LessonSession {
 		RecentStrums:      make([]StrumRecord, 0, 5),
 		TransitionHistory: make(map[string]*dsp.TransitionStats),
 	}
+	s.StrumsSinceCue = 100 // the first mistake of a session is always worth speaking
 	s.setStep(0)
 	return s
 }
@@ -159,6 +169,8 @@ func (s *LessonSession) ResetAttemptCoaching() {
 	s.CoachedWrongChord = false
 	s.CoachedTransition = false
 	s.StrumRhythmCoached = false
+	s.AttemptsThisKind = 0
+	s.LastErrorKind = coach.KindNone
 }
 
 // ResetStrumHold clears inter-strum rhythm tracking for a new chord hold.
@@ -337,5 +349,3 @@ func (s *LessonSession) FormatPracticeSummary() string {
 	return fmt.Sprintf("Duration: %s | Total Strums: %d | Clean Strums: %d (%.0f%% accuracy)",
 		dur, s.TotalStrums, s.TotalCorrect, accuracy)
 }
-
-

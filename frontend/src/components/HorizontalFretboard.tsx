@@ -1,266 +1,149 @@
 'use client';
 
 import React from 'react';
-import { ChordData } from '@/lib/chords';
-
-export interface AnchorFinger {
-  string_index: number;
-  fret: number;
-}
+import { Chord, STRING_NAMES } from '@/lib/catalog';
 
 interface Props {
-  chord: ChordData | null;
+  chord: Chord | null;
   stringStatus?: string[];
-  anchorFingers?: AnchorFinger[];
-  isBlank?: boolean;
+  anchorFingers?: { string_index: number; fret: number }[];
 }
 
-export const HorizontalFretboard: React.FC<Props> = ({
-  chord,
-  stringStatus = [],
-  anchorFingers = [],
-  isBlank = false,
-}) => {
-  // SVG dimensions for wide, balanced aspect ratio
-  const svgWidth = 1000;
-  const svgHeight = 210;
+const STATUS_COLOR: Record<string, string> = {
+  ok: '#f3efe6',
+  muted: '#d9735f',
+  buzz: '#e9b872',
+  silent: '#6f7378',
+};
 
-  // Layout zones
-  // Left: string labels (E, B, G, D, A, E)
-  // White fretboard starts after string labels
-  const labelX = 26;
-  const boardStartX = 56;
-  const boardEndX = svgWidth - 14;
-  const boardWidth = boardEndX - boardStartX;
+// The horizontal board is the main stage: it reads like the guitar lying in
+// front of you, so string status and the shape live in one place.
+export const HorizontalFretboard: React.FC<Props> = ({ chord, stringStatus = [], anchorFingers = [] }) => {
+  const w = 1000;
+  const h = 220;
+  const labelX = 30;
+  const boardLeft = 62;
+  const boardRight = w - 16;
+  const boardWidth = boardRight - boardLeft;
+  const topY = 34;
+  const bottomY = 182;
+  const rowGap = (bottomY - topY) / 5;
+  const frets = 5;
+  const fretW = boardWidth / frets;
 
-  const topStringY = 32;
-  const bottomStringY = 172;
-  const stringSpanY = bottomStringY - topStringY;
-  const numStrings = 6;
-  const stringSpacing = stringSpanY / (numStrings - 1); // 28px
-
-  const numFrets = 5;
-  const fretWidth = boardWidth / numFrets;
-
-  // Strings from high e (top, row 0) to low E (bottom, row 5)
-  const stringNames = ['E', 'B', 'G', 'D', 'A', 'E'];
-  // Gauges: row 0 (high e) is 1.6px, row 5 (low E) is 3.8px
-  const stringGauges = [1.6, 2.0, 2.4, 2.8, 3.3, 3.8];
-
-  // Inlay marker dots at frets 3 and 5 (between string row 2 and 3)
-  const inlayFrets = [3, 5];
-  const inlayY = topStringY + 2.5 * stringSpacing;
-
-  const getStringY = (stringIndex: number) => {
-    // stringIndex: 0 = low E, 5 = high e
-    const row = 5 - stringIndex;
-    return topStringY + row * stringSpacing;
-  };
-
-  const getNutMarker = (stringIndex: number): 'O' | 'X' | null => {
-    if (isBlank || !chord) return null;
-    const f = chord.diagram.frets[stringIndex];
-    if (f === -1) return 'X';
-    if (f === 0) return 'O';
-    return null;
-  };
+  const rowY = (stringIndex: number) => bottomY - stringIndex * rowGap;
+  const fretX = (fret: number) => boardLeft + (fret - 0.5) * fretW;
+  const gauge = (stringIndex: number) => 1.5 + (5 - stringIndex) * 0.42;
 
   return (
-    <div className="w-full select-none flex items-center justify-center">
-      <svg
-        viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-        className="w-full h-auto drop-shadow-md"
-        xmlns="http://www.w3.org/2000/svg"
-      >
-        <defs>
-          {/* Finger marker soft cyan drop shadow */}
-          <filter id="cyanGlow" x="-30%" y="-30%" width="160%" height="160%">
-            <feDropShadow dx="0" dy="4" stdDeviation="5" floodColor="#38bdf8" floodOpacity="0.45" />
-          </filter>
-        </defs>
+    <svg viewBox={`0 0 ${w} ${h}`} className="w-full h-auto" role="img" aria-label="Fretboard">
+      <defs>
+        <linearGradient id="board" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stopColor="#1b1f24" />
+          <stop offset="100%" stopColor="#111418" />
+        </linearGradient>
+      </defs>
 
-        {/* ── Fret Numbers above fretboard ──────────────────────────── */}
-        {Array.from({ length: numFrets }).map((_, i) => {
-          const fretNum = i + 1;
-          const cx = boardStartX + (fretNum - 0.5) * fretWidth;
-          return (
-            <text
-              key={`fret-num-${fretNum}`}
-              x={cx}
-              y={topStringY - 18}
-              textAnchor="middle"
-              dominantBaseline="central"
-              fontSize="12"
-              fontWeight="600"
-              fontFamily="system-ui, -apple-system, sans-serif"
-              fill="#64748b"
-            >
-              {fretNum}
-            </text>
-          );
-        })}
+      <rect x={boardLeft} y={topY - 12} width={boardWidth} height={bottomY - topY + 24} rx={10} fill="url(#board)" />
 
-        {/* ── White Fretboard Slat (as in reference image) ──────────── */}
-        <rect
-          x={boardStartX}
-          y={topStringY - 12}
-          width={boardWidth}
-          height={stringSpanY + 24}
-          rx={10}
-          fill="#FFFFFF"
-        />
+      {/* inlays */}
+      {[3, 5].map((f) => (
+        <circle key={f} cx={boardLeft + (f - 0.5) * fretW} cy={(topY + bottomY) / 2} r={3.2} fill="#3a4048" />
+      ))}
 
-        {/* ── Vertical Fret Wire Lines (Cyan) ───────────────────────── */}
-        {Array.from({ length: numFrets }).map((_, i) => {
-          const fretNum = i + 1;
-          const x = boardStartX + fretNum * fretWidth;
-          return (
-            <line
-              key={`fret-wire-${fretNum}`}
-              x1={x}
-              y1={topStringY - 12}
-              x2={x}
-              y2={bottomStringY + 12}
-              stroke="#38bdf8"
-              strokeWidth="1.5"
-            />
-          );
-        })}
-
-        {/* ── Nut Bar on left edge of white fretboard (Solid Black) ── */}
+      {/* fret wires */}
+      {Array.from({ length: frets + 1 }).map((_, i) => (
         <line
-          x1={boardStartX + 2}
-          y1={topStringY - 12}
-          x2={boardStartX + 2}
-          y2={bottomStringY + 12}
-          stroke="#0f172a"
-          strokeWidth="4"
-          strokeLinecap="round"
+          key={`f${i}`}
+          x1={boardLeft + i * fretW}
+          x2={boardLeft + i * fretW}
+          y1={topY - 12}
+          y2={bottomY + 12}
+          stroke={i === 0 ? '#5a616a' : '#2e333a'}
+          strokeWidth={i === 0 ? 3 : 1}
         />
+      ))}
 
-        {/* ── Inlay Dots (soft light cyan on frets 3 and 5) ─────────── */}
-        {inlayFrets.map((fret) => {
-          const cx = boardStartX + (fret - 0.5) * fretWidth;
+      {/* strings */}
+      {STRING_NAMES.map((_, i) => {
+        const status = stringStatus[i] ?? 'ok';
+        const color = STATUS_COLOR[status] ?? '#f3efe6';
+        const muted = chord?.diagram.frets[i] === -1;
+        return (
+          <line
+            key={`s${i}`}
+            x1={boardLeft}
+            x2={boardRight}
+            y1={rowY(i)}
+            y2={rowY(i)}
+            stroke={muted ? '#33383f' : color}
+            strokeOpacity={muted ? 0.6 : status === 'ok' ? 0.78 : 1}
+            strokeWidth={gauge(i)}
+            strokeDasharray={muted ? '4 6' : undefined}
+          />
+        );
+      })}
+
+      {/* string names */}
+      {STRING_NAMES.map((name, i) => (
+        <text
+          key={`l${i}`}
+          x={labelX}
+          y={rowY(i) + 4}
+          textAnchor="middle"
+          fontSize={11}
+          fill={stringStatus[i] && stringStatus[i] !== 'ok' ? STATUS_COLOR[stringStatus[i]] : '#6f7378'}
+        >
+          {['E', 'A', 'D', 'G', 'B', 'e'][i]}
+        </text>
+      ))}
+
+      {/* fret numbers */}
+      {Array.from({ length: frets }).map((_, i) => (
+        <text
+          key={`fn${i}`}
+          x={boardLeft + (i + 0.5) * fretW}
+          y={bottomY + 26}
+          textAnchor="middle"
+          fontSize={9}
+          fill="#6b727c"
+        >
+          {i + 1}
+        </text>
+      ))}
+
+      {/* the shape */}
+      {chord?.diagram.frets.map((fret, i) => {
+        if (fret <= 0) return null;
+        const cx = fretX(fret);
+        const cy = rowY(i);
+        const anchor = anchorFingers.some((a) => a.string_index === i && a.fret === fret);
+        return (
+          <g key={`d${i}`}>
+            {anchor && <circle cx={cx} cy={cy} r={18} fill="none" stroke="#e9b872" strokeWidth={1} opacity={0.45} />}
+            <circle cx={cx} cy={cy} r={13} fill={anchor ? '#e9b872' : '#f3efe6'} />
+            <text x={cx} y={cy + 4} textAnchor="middle" fontSize={11} fontWeight={700} fill="#0a0b0d">
+              {chord.diagram.fingers[i] || ''}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* open / muted markers at the nut */}
+      {chord?.diagram.frets.map((fret, i) => {
+        if (fret > 0) return null;
+        const x = boardLeft - 14;
+        const y = rowY(i);
+        if (fret < 0) {
           return (
-            <circle
-              key={`inlay-dot-${fret}`}
-              cx={cx}
-              cy={inlayY}
-              r={4}
-              fill="#bae6fd"
-            />
-          );
-        })}
-
-        {/* ── 6 Guitar Strings (Horizontal) ─────────────────────────── */}
-        {Array.from({ length: numStrings }).map((_, row) => {
-          const stringIndex = 5 - row;
-          const y = topStringY + row * stringSpacing;
-          const gauge = stringGauges[row];
-          const isMutedIssue = stringStatus[stringIndex] === 'muted';
-          const stringName = stringNames[row];
-          const marker = getNutMarker(stringIndex);
-
-          return (
-            <g key={`string-row-${row}`}>
-              {/* String Name in Cyan outside the white board on left */}
-              <text
-                x={labelX}
-                y={y}
-                dominantBaseline="central"
-                textAnchor="middle"
-                fontSize="13"
-                fontWeight="700"
-                fontFamily="system-ui, -apple-system, sans-serif"
-                fill="#38bdf8"
-              >
-                {stringName}
-              </text>
-
-              {/* String Wire running horizontally across white board */}
-              <line
-                x1={boardStartX + 2}
-                y1={y}
-                x2={boardEndX}
-                y2={y}
-                stroke={isMutedIssue ? '#f59e0b' : '#94a3b8'}
-                strokeWidth={gauge}
-                strokeLinecap="butt"
-              />
-
-              {/* Subtle Open string indicator dot or symbol near nut */}
-              {marker === 'O' && (
-                <circle
-                  cx={boardStartX + 12}
-                  cy={y}
-                  r={3.5}
-                  fill="none"
-                  stroke="#38bdf8"
-                  strokeWidth="1.5"
-                  opacity={0.7}
-                />
-              )}
+            <g key={`x${i}`} stroke="#d9735f" strokeWidth={1.6} strokeLinecap="round" opacity={0.85}>
+              <line x1={x - 4} y1={y - 4} x2={x + 4} y2={y + 4} />
+              <line x1={x + 4} y1={y - 4} x2={x - 4} y2={y + 4} />
             </g>
           );
-        })}
-
-        {/* ── Finger Position Markers (Matching Reference Image) ───── */}
-        {!isBlank &&
-          chord &&
-          chord.fingerPlacements.map((fp) => {
-            if (fp.fret <= 0 || fp.fret > numFrets) return null;
-
-            // Center of fret column
-            const cx = boardStartX + (fp.fret - 0.5) * fretWidth;
-            const cy = getStringY(fp.stringIndex);
-            const isMutedIssue = stringStatus[fp.stringIndex] === 'muted';
-            const isAnchor = anchorFingers.some(
-              (a) => a.string_index === fp.stringIndex && a.fret === fp.fret
-            );
-
-            return (
-              <g key={`finger-${fp.fingerNumber}-${fp.stringIndex}-${fp.fret}`}>
-                {/* Anchor outer ring for planted fingers across transitions */}
-                {isAnchor && !isMutedIssue && (
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={23}
-                    fill="none"
-                    stroke="#10b981"
-                    strokeWidth="2.5"
-                    strokeDasharray="4 3"
-                  />
-                )}
-
-                {/* Glowing Blue/Cyan Finger Badge */}
-                <circle
-                  cx={cx}
-                  cy={cy}
-                  r={18}
-                  fill={isMutedIssue ? '#fef3c7' : isAnchor ? '#d1fae5' : '#e0f2fe'}
-                  stroke={isMutedIssue ? '#f59e0b' : isAnchor ? '#10b981' : '#38bdf8'}
-                  strokeWidth="2.5"
-                  filter="url(#cyanGlow)"
-                />
-
-                {/* Clear Finger Number Inside Badge */}
-                <text
-                  x={cx}
-                  y={cy}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  fill={isMutedIssue ? '#b45309' : isAnchor ? '#047857' : '#0284c7'}
-                  fontSize="14"
-                  fontWeight="800"
-                  fontFamily="system-ui, -apple-system, sans-serif"
-                >
-                  {fp.fingerNumber}
-                </text>
-              </g>
-            );
-          })}
-      </svg>
-    </div>
+        }
+        return <circle key={`o${i}`} cx={x} cy={y} r={4.5} fill="none" stroke="#6f7378" strokeWidth={1.3} />;
+      })}
+    </svg>
   );
 };

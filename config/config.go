@@ -112,7 +112,13 @@ func Load() *Config {
 	lkSecret := strings.TrimSpace(os.Getenv("LIVEKIT_API_SECRET"))
 	ttsKey := strings.TrimSpace(os.Getenv("TTS_API_KEY"))
 	dgKey := strings.TrimSpace(os.Getenv("DEEPGRAM_API_KEY"))
-	groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	// Any OpenAI-compatible endpoint can drive the coaching conversation:
+	// Groq by default, or whatever LLM_BASE_URL points at. The key can come
+	// from LLM_API_KEY so a non-Groq provider never has to masquerade as Groq.
+	groqKey := strings.TrimSpace(os.Getenv("LLM_API_KEY"))
+	if groqKey == "" {
+		groqKey = strings.TrimSpace(os.Getenv("GROQ_API_KEY"))
+	}
 
 	features := FeatureAvailability{
 		LiveKit:              lkURL != "" && lkKey != "" && lkSecret != "",

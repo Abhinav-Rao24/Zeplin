@@ -268,7 +268,7 @@ function computeChroma(mag, tuningOffsetCents) {
   return chroma;
 }
 
-const CHORD_EVENT_VERSION = 2;
+const CHORD_EVENT_VERSION = 3;
 const OPEN_STRING_FREQS = [82.41, 110.00, 146.83, 196.00, 246.94, 329.63]; // low E2 -> high e4
 
 // ─── Per-String Raw Spectral Measurements ──────────────────────────────────
@@ -344,12 +344,30 @@ function computePerStringMetrics(mag, targetFrets, tuningOffsetCents) {
 // ─── Chord Template Matcher ───────────────────────────────────────────────
 function matchChord(chroma) {
   let bestName = 'Unknown', bestScore = -1;
+  let secondName = '', secondScore = -1;
   for (const [name, template] of Object.entries(TEMPLATES)) {
     let dot = 0;
     for (let i = 0; i < 12; i++) dot += chroma[i] * template[i];
-    if (dot > bestScore) { bestScore = dot; bestName = name; }
+    if (dot > bestScore) {
+      // Demote the previous best rather than tracking scores separately.
+      secondName = bestName; secondScore = bestScore;
+      bestScore = dot; bestName = name;
+    } else if (dot > secondScore) {
+      secondScore = dot; secondName = name;
+    }
   }
-  return { chord: bestName, confidence: bestScore };
+  return { chord: bestName, confidence: bestScore, runnerUp: secondName, runnerUpScore: secondScore };
+}
+
+// Normalizes a chroma vector so its largest bin is 1.0, for transport.
+// The matcher works on the normalized vector; sending it lets the UI show the
+// pitch classes that actually rang instead of only the winning chord name.
+function normalizedChroma(chroma) {
+  let max = 0;
+  for (let i = 0; i < 12; i++) if (chroma[i] > max) max = chroma[i];
+  const out = new Array(12);
+  for (let i = 0; i < 12; i++) out[i] = max > 0 ? Math.round((chroma[i] / max) * 1000) / 1000 : 0;
+  return out;
 }
 
 // ─── Main AudioWorklet Processor ─────────────────────────────────────────
@@ -531,7 +549,7 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     if (harmRatio < effectiveHarmonicThreshold) return; // inharmonic noise burst / speech plosive
 
     // ── Chord Match ───────────────────────────────────────────────────────
-    const { chord, confidence } = matchChord(chroma);
+    const { chord, confidence, runnerUp, runnerUpScore } = matchChord(chroma);
     if (confidence < COSINE_MIN_CONFIDENCE) return; // ambiguous
 
     // ── Inversion Detection ───────────────────────────────────────────────
@@ -571,6 +589,9 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
       bass_note:               bassNote,
       bass_hz:                 Math.round(bassHz * 10) / 10,
       confidence:              Math.round(confidence * 1000) / 1000,
+      runner_up_chord:         runnerUp,
+      runner_up_score:         Math.round(Math.max(runnerUpScore, 0) * 1000) / 1000,
+      chroma:                  normalizedChroma(chroma),
       inversion:               isInversion,
       tuning_offset_cents:     Math.round(this._tuningOffsetCents * 10) / 10,
       rms_dbfs:                Math.round(dbfs * 10) / 10,

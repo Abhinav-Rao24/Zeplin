@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Abhinav-Rao24/Zeplin/brain"
+	"github.com/Abhinav-Rao24/Zeplin/coach"
 	"github.com/Abhinav-Rao24/Zeplin/dsp"
 	"github.com/Abhinav-Rao24/Zeplin/memory"
 	"github.com/Abhinav-Rao24/Zeplin/tts"
@@ -109,6 +110,9 @@ type Orchestrator struct {
 	uiSeq                atomic.Uint64
 	llmTimeout           time.Duration
 	perStringDiagnostics bool
+	policy               coach.Policy
+	latency              *LatencyTracker
+	mode                 string
 	droppedLateReplies   atomic.Int64
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -163,6 +167,9 @@ func NewOrchestrator(b *brain.Brain, t *tts.DeepgramStreamTTS, pub FeedbackPubli
 		slowCh:      make(chan llmTask, 16),
 		ttsQueue:    dsp.NewDropOldestQueue[ttsItem](1),
 		llmTimeout:  8 * time.Second,
+		policy:      coach.DefaultPolicy(),
+		latency:     NewLatencyTracker(256),
+		mode:        "livekit",
 		ctx:         ctx,
 		cancel:      cancel,
 	}
@@ -194,6 +201,18 @@ func (o *Orchestrator) SetTTSRunner(runner TTSRunner) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.ttsRunner = runner
+}
+
+// SetTTSRunnerIfUnset installs a speech sink only when none is present, so a
+// local-mode line sink never displaces a real TTS engine.
+func (o *Orchestrator) SetTTSRunnerIfUnset(runner TTSRunner) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.ttsRunner != nil {
+		return false
+	}
+	o.ttsRunner = runner
+	return true
 }
 
 // SetTTSQueueCap configures the bounded capacity of the TTS queue.
@@ -336,7 +355,15 @@ func (o *Orchestrator) ttsLoop() {
 		runner := o.ttsRunner
 		o.mu.Unlock()
 		if runner != nil {
-			if err := runner.Speak(item.text); err != nil {
+			var err error
+			if sf, ok := runner.(interface {
+				SpeakFor(sessionID, text string) error
+			}); ok {
+				err = sf.SpeakFor(item.sessionID, item.text)
+			} else {
+				err = runner.Speak(item.text)
+			}
+			if err != nil {
 				log.Printf("[TTS] Speak failed (%v); publishing coaching line to UI", err)
 				o.publishFallbackFeedback(item.sessionID, item.text)
 			}
@@ -428,7 +455,6 @@ func (o *Orchestrator) StartSession(sessionID string) {
 	}
 	sess.lastGreetingAt = time.Now()
 	o.mu.Unlock()
-
 
 	var greeting string
 	_, _, currIdx := sess.SnapshotStep()
@@ -675,6 +701,16 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 		IsCorrect:     isClean,
 	})
 
+	// ── Feedback-policy bookkeeping ────────────────────────────────────────
+	// One strum has passed, clean or not. The coaching policy uses these
+	// counters to space its corrections (see coach/policy.go).
+	sess.mu.Lock()
+	sess.StrumsSinceCue++
+	if isClean {
+		sess.CleanSinceCue++
+	}
+	sess.mu.Unlock()
+
 	// ── VAD & Conversational Turn Gate ─────────────────────────────────────
 	// Suppress lesson progression and automated feedback while student voice is actively speaking,
 	// or while the agent is engaged in a conversational turn (thinking or speaking).
@@ -800,8 +836,8 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 			_ = o.store.RecordMistake(sess.SessionID, target, string(MistakeInversion), evt.BassNote)
 		}
 		sess.ResetStreak()
-		msg := fmt.Sprintf("Watch your %s string — it's ringing out. Mute it.", evt.BassNote)
-		o.speakAttemptOnce(sess, &sess.CoachedInversion, sessionID, msg)
+		decision := o.coachDecide(sess, coach.KindWrongBass, target, evt.DetectedChord, stringIndexForNote(evt.BassNote), evt.BassNote, evt)
+		msg, _ := o.applyCue(sess, sessionID, decision, evt)
 		o.publishState(sess, evt, msg)
 		return
 	}
@@ -809,20 +845,20 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	// ── Case 3: Correct chord name, but one string muted or buzzing ─────
 	if evt.DetectedChord == target && (len(mutedIssues) > 0 || len(buzzIssues) > 0) {
 		sess.RecordMistake(MistakeMutedString)
-		var problemIdx int
-		var msg string
+		problemIdx := -1
+		kind := coach.KindMutedString
 		if len(mutedIssues) > 0 {
 			problemIdx = mutedIssues[0]
-			msg = fmt.Sprintf("Your %s string is muted. Arch your fretting finger.", stringIndexToName(problemIdx))
 		} else {
 			problemIdx = buzzIssues[0]
-			msg = fmt.Sprintf("Your %s string is buzzing. Press right behind the fret wire.", stringIndexToName(problemIdx))
+			kind = coach.KindBuzz
 		}
 		if o.store != nil {
 			_ = o.store.RecordMistake(sess.SessionID, target, string(MistakeMutedString), stringIndexToName(problemIdx))
 		}
 		sess.ResetStreak()
-		o.speakAttemptOnce(sess, &sess.CoachedMutedOrBuzz, sessionID, msg)
+		decision := o.coachDecide(sess, kind, target, evt.DetectedChord, problemIdx, evt.BassNote, evt)
+		msg, _ := o.applyCue(sess, sessionID, decision, evt)
 		o.publishState(sess, evt, msg)
 		return
 	}
@@ -834,20 +870,11 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	}
 	sess.ResetStreak()
 
-	targetDisplay := displayName(target)
-	detectedDisplay := displayName(evt.DetectedChord)
-	mistakeCount := sess.MistakeLog[MistakeWrongChord]
-
-	var msg string
-	switch {
-	case mistakeCount > 5:
-		msg = fmt.Sprintf("Still not %s. Try placing your fingers one at a time, then strum.", targetDisplay)
-	case mistakeCount > 2:
-		msg = fmt.Sprintf("Check your shape — that was %s, not %s.", detectedDisplay, targetDisplay)
-	default:
-		msg = fmt.Sprintf("That sounded like %s. Aim for %s.", detectedDisplay, targetDisplay)
-	}
-	o.speakAttemptOnce(sess, &sess.CoachedWrongChord, sessionID, msg)
+	// The policy decides whether this strum is worth a spoken line at all. A
+	// weak or ambiguous match is not asserted as a mistake; the screen still
+	// shows what was heard, so the student can see it without being told.
+	decision := o.coachDecide(sess, coach.KindWrongChord, target, evt.DetectedChord, -1, evt.BassNote, evt)
+	msg, _ := o.applyCue(sess, sessionID, decision, evt)
 	o.publishState(sess, evt, msg)
 }
 
@@ -1135,27 +1162,92 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 	if o.publisher == nil {
 		return
 	}
+	o.publisher(o.buildState(sess, evt, feedback))
+}
+
+// SetMode labels snapshots with the transport in use ("livekit" or "local").
+func (o *Orchestrator) SetMode(mode string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if mode != "" {
+		o.mode = mode
+	}
+}
+
+// buildState assembles a complete, self-describing snapshot of a session.
+// It is the single place the UI gets its truth from: curriculum position,
+// chord shape, what was heard, the coaching line, the running score and the
+// measured latency all come from here, so the browser holds no second copy
+// that could drift.
+func (o *Orchestrator) buildState(sess *LessonSession, evt dsp.ChordEvent, feedback string) dsp.UIStateUpdate {
 	activeTarget := sess.ActiveTarget()
 	sess.mu.Lock()
 	tr := sess.LastTransition
 	step := sess.CurrentStep
 	streak := sess.SuccessStreak
+	idx := sess.CurriculumIdx
+	stats := dsp.SessionStats{
+		Strums:            sess.TotalStrums,
+		Clean:             sess.TotalCorrect,
+		SecondsPracticing: int(time.Since(sess.StartedAt).Seconds()),
+	}
+	if sess.TotalStrums > 0 {
+		stats.Accuracy = round2(float64(sess.TotalCorrect) / float64(sess.TotalStrums) * 100)
+	}
+	if len(sess.MistakeLog) > 0 {
+		stats.Mistakes = make(map[string]int, len(sess.MistakeLog))
+		for k, v := range sess.MistakeLog {
+			stats.Mistakes[string(k)] = v
+		}
+	}
+	lastCue := sess.LastCue
+	tuning := dsp.TuningInfo{OffsetCents: round2(sess.TuningOffsetCents), Calibrated: sess.TuningCalibrated}
 	sess.mu.Unlock()
+	if feedback == "" && lastCue != nil {
+		// The line the student last heard is the line the screen shows until the
+		// next one replaces it.
+		feedback = lastCue.Text
+	}
+
+	if tr != nil {
+		stats.LastTransitionMs = tr.LastMs
+		stats.BestTransitionMs = tr.BestMs
+	}
+
 	var anchors []dsp.AnchorFinger
 	if step.Exercise == ExerciseTransition {
 		anchors = DeriveAnchorFrets(step.TargetChord, step.SecondChord)
 	}
 	targetDef := ChordByName(activeTarget)
 	var targetFrets []int
+	var mutedStrings []int
 	if targetDef != nil {
 		targetFrets = append([]int(nil), targetDef.OpenStringFingering...)
+		mutedStrings = append([]int(nil), targetDef.MutedStrings...)
 	}
+
+	latencyStats := o.latency.Snapshot()
 	seq := o.uiSeq.Add(1)
-	perStringEnabled := o.PerStringDiagnostics()
+	o.mu.Lock()
+	mode := o.mode
+	o.mu.Unlock()
+
 	update := dsp.UIStateUpdate{
-		Version:               dsp.ChordEventVersion,
-		EventID:               fmt.Sprintf("ui_%d", seq),
-		Event:                 "lesson_state_update",
+		Version:   dsp.ChordEventVersion,
+		EventID:   fmt.Sprintf("ui_%d", seq),
+		Event:     "lesson_state_update",
+		SessionID: sess.SessionID,
+		Mode:      mode,
+		Step: &dsp.StepInfo{
+			ID:            step.ID,
+			Index:         idx,
+			Total:         len(V1Curriculum),
+			Name:          step.Name,
+			Exercise:      string(step.Exercise),
+			TargetChord:   step.TargetChord,
+			SecondChord:   step.SecondChord,
+			RepsToAdvance: step.RepsToAdvance,
+		},
 		TargetChord:           activeTarget,
 		TargetFrets:           targetFrets,
 		CurrentStreak:         streak,
@@ -1163,16 +1255,28 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 		StringStatus:          make([]string, 6),
 		Transition:            tr,
 		AnchorFingers:         anchors,
-		ExperimentalPerString: perStringEnabled,
+		ExperimentalPerString: o.PerStringDiagnostics(),
+		DetectedChord:         evt.DetectedChord,
+		Confidence:            evt.Confidence,
+		RunnerUpChord:         evt.RunnerUpChord,
+		RunnerUpScore:         evt.RunnerUpScore,
+		Chroma:                evt.Chroma,
+		Inversion:             evt.Inversion,
+		BassNote:              evt.BassNote,
+		Coach:                 lastCue,
+		Stats:                 &stats,
+		Latency:               &latencyStats,
+		Tuning:                &tuning,
+		Complete:              idx == len(V1Curriculum)-1 && streak >= step.RepsToAdvance,
 	}
 	for i := 0; i < 6; i++ {
-		if targetDef != nil && containsInt(targetDef.MutedStrings, i) {
+		if containsInt(mutedStrings, i) {
 			update.StringStatus[i] = "muted"
 		} else {
 			update.StringStatus[i] = "ok"
 		}
 	}
-	if perStringEnabled {
+	if update.ExperimentalPerString {
 		mutedIssues, buzzIssues := diagnoseStrings(evt, targetDef)
 		for _, mutedIdx := range mutedIssues {
 			if mutedIdx >= 0 && mutedIdx < 6 {
@@ -1185,7 +1289,39 @@ func (o *Orchestrator) publishState(sess *LessonSession, evt dsp.ChordEvent, fee
 			}
 		}
 	}
-	o.publisher(update)
+	return update
+}
+
+// Snapshot returns the current state of a session without processing a strum.
+func (o *Orchestrator) Snapshot(sessionID string) dsp.UIStateUpdate {
+	sess := o.GetOrCreateSession(sessionID)
+	return o.buildState(sess, dsp.ChordEvent{}, "")
+}
+
+// HandleChordEventSync processes one strum and returns the resulting snapshot.
+// The local HTTP API uses it so a single request carries both the decision and
+// the new screen state; the LiveKit path keeps the fire-and-forget variant.
+func (o *Orchestrator) HandleChordEventSync(sessionID string, evt dsp.ChordEvent) dsp.UIStateUpdate {
+	start := time.Now()
+	done := make(chan struct{})
+	select {
+	case o.fastCh <- fastTask{kind: fastChord, sessionID: sessionID, evt: evt, done: done}:
+	case <-o.ctx.Done():
+		return o.Snapshot(sessionID)
+	}
+	select {
+	case <-done:
+	case <-o.ctx.Done():
+	}
+	o.latency.Record(float64(time.Since(start).Microseconds()) / 1000.0)
+	// Rebuild from the session plus this strum so the response carries what was
+	// heard (detection, chroma, the cue) and not just the standing lesson state.
+	return o.buildState(o.GetOrCreateSession(sessionID), evt, "")
+}
+
+// Latency returns the current server-side decision latency statistics.
+func (o *Orchestrator) Latency() dsp.LatencyStats {
+	return o.latency.Snapshot()
 }
 
 func containsInt(slice []int, val int) bool {

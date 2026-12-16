@@ -1,404 +1,373 @@
 'use client';
 
-import React, { useEffect, useState, useCallback } from 'react';
-import { MicOff, ChevronDown } from 'lucide-react';
-import { ChordData, CHORD_LIBRARY, LESSON_SEQUENCE } from '@/lib/chords';
+import React, { useCallback, useEffect, useMemo } from 'react';
+import { usePractice } from '@/lib/usePractice';
+import { orderedChordIds, stepLabel } from '@/lib/catalog';
 import { HorizontalFretboard } from '@/components/HorizontalFretboard';
-import { useGuitarAudio, DEV_AUDIO_FILE_MODE } from '@/lib/useGuitarAudio';
+import { ChordDiagram } from '@/components/ChordDiagram';
+import { ChromaRibbon } from '@/components/ChromaRibbon';
+import { CoachPanel } from '@/components/CoachPanel';
+import { CurriculumRail } from '@/components/CurriculumRail';
+import { SessionSummary } from '@/components/SessionSummary';
 
-const GUITAR_TIPS = [
-  'Keep your thumb relaxed behind the neck — never grip like a baseball bat.',
-  'Press just behind the fret wire, not on top of it, for a clean note.',
-  'Arch your fretting fingers so their tips press the strings, not the pads.',
-  'Strum from the wrist, not the whole arm — small, controlled motion.',
-  'Practice chord transitions slowly; speed comes with muscle memory.',
-  'Tune every single time you pick up the guitar — even a few cents matters.',
-  'Muted strings usually mean a finger is accidentally resting on them.',
-  'Relax your fretting hand between chords to avoid tension and fatigue.',
-  'Listen for each string ringing cleanly when you pluck them individually.',
-  'Calluses build over weeks — the fingertip soreness is temporary.',
-];
-
-// Clean black mic SVG matching the reference image
-function BlackMicIcon({ size = 24 }: { size?: number }) {
+function MicIcon({ muted }: { muted: boolean }) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="#0f172a"
-      strokeWidth="2.4"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
+    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9"
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <rect x="9" y="2" width="6" height="12" rx="3" />
       <path d="M5 10a7 7 0 0 0 14 0" />
       <line x1="12" y1="19" x2="12" y2="22" />
-      <line x1="9" y1="22" x2="15" y2="22" />
+      {muted && <line x1="3" y1="3" x2="21" y2="21" stroke="#d9735f" />}
     </svg>
   );
 }
 
-// Waveform animation while Zeplin is speaking
-function SpeakingWave() {
-  return (
-    <div className="flex items-center gap-1 h-7">
-      {[14, 24, 18, 28, 20, 24, 14].map((h, i) => (
-        <span
-          key={i}
-          className="wave-bar rounded-full"
-          style={{ width: 3, height: h, background: '#38bdf8', minHeight: 4 }}
-        />
-      ))}
-    </div>
-  );
-}
-
-// Subtle animated dots while listening
-function ListeningDots() {
-  return (
-    <div className="flex items-center gap-1.5 opacity-60">
-      {Array.from({ length: 11 }).map((_, i) => (
-        <span
-          key={i}
-          className="w-1 h-1 rounded-full bg-slate-500 ldot inline-block"
-        />
-      ))}
-    </div>
-  );
-}
-
-export default function ZeplinLessonPage() {
+export default function ZeplinPage() {
+  const p = usePractice();
   const {
-    state,
-    isMicMuted,
-    toggleMic,
-    startSession,
-    endSession,
-    devAudioPlaying,
-    playAudioFile,
-    stopAudioFile,
-  } = useGuitarAudio();
-  const [hasStarted, setHasStarted] = useState(false);
-  const [selectedDevFile, setSelectedDevFile] = useState<File | null>(null);
-  const [tipIndex, setTipIndex] = useState(0);
-  const [tipVisible, setTipVisible] = useState(true);
+    phase, connected, micOn, error, state, catalog, steps, mode,
+    serverP50, e2eMs, summary, voiceOn, demo,
+    start, stop, toggleMic, setVoice, setTarget, nextStep, replayChord, endSession,
+    devAudioFile, devAudioPlaying, devEvents, playAudioFile, stopAudioFile,
+  } = p;
+  const devInput = React.useRef<HTMLInputElement>(null);
 
-  const currentChordId = state.targetChord || 'E_Minor';
-  const chordData: ChordData | null = CHORD_LIBRARY[currentChordId] || null;
+  const chordId = state?.target_chord ?? steps[0]?.target_chord ?? '';
+  const chord = chordId ? catalog[chordId] : null;
+  const step = state?.step;
+  const inARow = state?.current_streak ?? 0;
+  const reps = step?.reps_to_advance ?? 3;
+  const stats = state?.stats;
+  const accuracy = Math.round(stats?.accuracy ?? 0);
+  const chordIds = useMemo(() => orderedChordIds(catalog), [catalog]);
 
-  const lessonIndex = LESSON_SEQUENCE.indexOf(currentChordId);
-  const lessonNum = lessonIndex >= 0 ? lessonIndex + 1 : 1;
-  const totalLessons = LESSON_SEQUENCE.length;
-
-  const targetName = chordData ? chordData.name : 'A string';
-  const instruction = chordData?.fingerPlacements[0]
-    ? `Place your ${chordData.fingerPlacements[0].fingerName.toLowerCase()} on the ${chordData.fingerPlacements[0].stringName}`
-    : 'Place your index finger on the second fret';
-
-  const isSpeaking = state.agentState === 'speaking';
-  const isListening = state.agentState === 'listening' && !isMicMuted;
-
-  // Auto-rotating tips slideshow
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setTipVisible(false);
-      setTimeout(() => {
-        setTipIndex((prev) => (prev + 1) % GUITAR_TIPS.length);
-        setTipVisible(true);
-      }, 400);
-    }, 6500);
-    return () => clearInterval(interval);
-  }, []);
-
-  // Connect on first user gesture
-  const handleUserGesture = useCallback(() => {
-    if (!state.connected && !hasStarted) {
-      setHasStarted(true);
-      startSession();
+  const instruction = useMemo(() => {
+    if (!chord) return 'Pick a chord to begin.';
+    if (step?.exercise === 'chord_transition' && step.second_chord) {
+      const second = catalog[step.second_chord];
+      return `Hold ${chord.displayName}, then move to ${second?.displayName ?? step.second_chord} and back.`;
     }
-  }, [state.connected, hasStarted, startSession]);
+    const first = chord.placements[0];
+    if (first) {
+      return `Start with your ${first.fingerName} finger on the ${first.stringName} string, fret ${first.fret}.`;
+    }
+    return chord.subtitle;
+  }, [catalog, chord, step]);
+
+  const onKey = useCallback((e: KeyboardEvent) => {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (connected) void endSession(); else void start();
+    }
+    if (e.key === 'v' || e.key === 'V') setVoice(!voiceOn);
+    if (e.key === 'r' || e.key === 'R') replayChord();
+    const n = Number(e.key);
+    if (n >= 1 && n <= chordIds.length) setTarget(chordIds[n - 1]);
+  }, [chordIds, connected, endSession, replayChord, setTarget, setVoice, start, voiceOn]);
 
   useEffect(() => {
-    const handleFirstClick = () => {
-      if (!state.connected && !hasStarted) {
-        setHasStarted(true);
-        startSession();
-      }
-    };
-    window.addEventListener('click', handleFirstClick, { once: true });
-    return () => window.removeEventListener('click', handleFirstClick);
-  }, [state.connected, hasStarted, startSession]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onKey]);
+
+  const heardClasses = useMemo(() => {
+    if (!state?.detected_chord) return [];
+    const c = catalog[state.detected_chord];
+    return c?.pitchClasses ?? [];
+  }, [catalog, state?.detected_chord]);
 
   return (
-    <div
-      onClick={handleUserGesture}
-      className="min-h-screen w-full bg-[#03060a] text-white flex flex-col justify-between selection:bg-[#38bdf8]/30 overflow-x-hidden font-sans relative"
-      style={{
-        backgroundImage:
-          'radial-gradient(circle at 50% 25%, rgba(14, 165, 233, 0.07) 0%, transparent 60%), radial-gradient(circle at 50% 75%, rgba(14, 165, 233, 0.05) 0%, transparent 55%)',
-      }}
-    >
-      {/* ── 1. TOP NAVIGATION BAR ─────────────────────────────────────── */}
-      <header className="w-full flex items-center justify-between px-8 py-5 border-b border-[#0d1e2b]/60">
-        {/* Left: Zeplin Logo (two cyan slanted pill shapes + zeplin text) */}
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-6 rounded-full bg-[#38bdf8] -rotate-[22deg] transform shadow-[0_0_8px_rgba(56,189,248,0.6)]" />
-            <span className="w-2.5 h-6 rounded-full bg-[#38bdf8] -rotate-[22deg] transform shadow-[0_0_8px_rgba(56,189,248,0.6)]" />
-          </div>
-          <span className="text-white font-bold text-xl tracking-tight">zeplin</span>
-        </div>
+    <div className="min-h-screen w-full bg-ink text-ivory">
+      {summary && (
+        <SessionSummary
+          summary={summary}
+          state={state}
+          onRestart={() => { setVoice(voiceOn); start(); }}
+          onDismiss={() => window.location.reload()}
+        />
+      )}
 
-        {/* Center: Lesson Pill + Dropdown Title */}
-        <div className="flex items-center gap-3.5">
-          <div className="px-3.5 py-1 rounded-full text-xs font-bold tracking-wider bg-[#0a2735] text-[#38bdf8] border border-[#143e52]">
-            LESSON {String(lessonNum).padStart(2, '0')}
+      {/* ── Header ─────────────────────────────────────────────────────── */}
+      <header className="border-b border-line/70">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-5 py-4 sm:px-8">
+          <div className="flex items-center gap-2.5">
+            <span className="flex items-center gap-1">
+              <span className="h-5 w-2 -rotate-[22deg] rounded-full bg-amber" />
+              <span className="h-5 w-2 -rotate-[22deg] rounded-full bg-amber/70" />
+            </span>
+            <span className="text-[17px] font-semibold tracking-tight">zeplin</span>
+            {demo && (
+              <span className="ml-1 rounded-full border border-teal/40 px-2 py-0.5 text-[9px] uppercase tracking-[0.18em] text-teal">
+                demo
+              </span>
+            )}
           </div>
-          <button
-            onClick={(e) => e.stopPropagation()}
-            className="flex items-center gap-1.5 text-sm font-semibold text-white hover:text-[#7dd3fc] transition-colors"
-          >
-            <span>{chordData ? `Play the ${chordData.name}` : 'Your first notes'}</span>
-            <ChevronDown size={15} className="text-slate-400" />
-          </button>
-        </div>
 
-        {/* Right: Feature Degraded Pills + Day Streak Badge + MK White Avatar */}
-        <div className="flex items-center gap-4">
-          {(!state.features.stt || !state.features.tts || !state.features.llm || !state.features.livekit) && (
-            <div className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-950/60 border border-amber-500/40 text-[11px] font-medium text-amber-300">
-              <span>Off:</span>
-              {!state.features.livekit && <span>LiveKit</span>}
-              {!state.features.stt && <span>STT</span>}
-              {!state.features.tts && <span>TTS</span>}
-              {!state.features.llm && <span>LLM</span>}
-            </div>
-          )}
-          <div className="flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#0a151e] border border-[#142d3d] text-xs font-medium">
-            <span className="text-white font-bold">{state.streak || 12}</span>
-            <span className="text-slate-400">day streak</span>
+          <div className="hidden sm:flex items-center gap-3 text-xs">
+            <span className="rounded-full border border-line px-2.5 py-1 text-[10px] uppercase tracking-[0.18em] text-ivory/45">
+              Lesson {String((step?.index ?? 0) + 1).padStart(2, '0')}
+            </span>
+            <span className="text-ivory/70">{stepLabel(step, catalog)}</span>
           </div>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              if (state.connected) {
-                endSession();
-              } else {
-                startSession();
+
+          <div className="flex items-center gap-2">
+            <span
+              className="hidden md:inline rounded-full border px-2.5 py-1 text-[10px] uppercase tracking-[0.16em]"
+              style={{
+                borderColor: mode === 'livekit' ? 'rgba(127,176,168,0.4)' : 'rgba(243,239,230,0.14)',
+                color: mode === 'livekit' ? '#7fb0a8' : 'rgba(243,239,230,0.45)',
+              }}
+              title={
+                mode === 'livekit'
+                  ? 'Voice conversation is on'
+                  : 'Running without cloud keys: coaching is spoken on this device'
               }
-            }}
-            title={state.connected ? 'Click to disconnect' : 'Click to connect'}
-            className="w-9 h-9 rounded-full bg-white text-black font-bold text-xs flex items-center justify-center shadow-lg hover:scale-105 active:scale-95 transition-transform"
-          >
-            MK
-          </button>
+            >
+              {mode === 'livekit' ? 'voice on' : 'on-device'}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => setVoice(!voiceOn)}
+              className={`rounded-full border px-2.5 py-1 text-[10px] uppercase tracking-[0.16em] transition ${
+                voiceOn ? 'border-line text-ivory/60' : 'border-ember/40 text-ember/80'
+              }`}
+              title="Toggle spoken coaching (V)"
+            >
+              {voiceOn ? 'sound' : 'muted'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => (connected ? toggleMic() : start())}
+              className={`flex h-9 items-center gap-2 rounded-full border px-3 text-xs transition ${
+                micOn ? 'border-line text-ivory/70 hover:text-ivory' : 'border-ember/40 text-ember/80'
+              }`}
+              title={micOn ? 'Mute microphone' : 'Unmute microphone'}
+            >
+              <MicIcon muted={!micOn} />
+              <span className="hidden sm:inline">{micOn ? 'mic live' : 'mic off'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => (connected ? endSession() : start())}
+              className="rounded-full bg-amber px-4 py-2 text-xs font-semibold text-ink transition hover:brightness-105 disabled:opacity-50"
+              disabled={phase === 'starting'}
+            >
+              {connected ? 'Finish' : phase === 'starting' ? 'Starting' : 'Start practice'}
+            </button>
+          </div>
         </div>
       </header>
 
-      {/* ── 2. MAIN EXERCISE CONTENT ──────────────────────────────────── */}
-      <main className="flex-1 flex flex-col items-center justify-center px-4 py-8 max-w-7xl mx-auto w-full">
-        {/* Exercise Header */}
-        <div className="text-center mb-7">
-          <p className="text-xs font-bold tracking-[0.25em] text-[#38bdf8] uppercase mb-2">
-            TODAY&apos;S EXERCISE &nbsp;•&nbsp; SINGLE NOTES
-          </p>
-          <h1 className="text-5xl md:text-6xl font-extrabold tracking-tight text-white mb-2.5">
-            Play the{' '}
-            <span className="relative inline-block text-white">
-              {targetName}
-              <span className="absolute -bottom-1.5 left-0 w-full h-2.5 bg-[#38bdf8] rounded-full shadow-[0_0_14px_rgba(56,189,248,0.7)]" />
-            </span>
-          </h1>
-          <p className="text-sm md:text-base text-[#7dd3fc]/80 font-normal">
-            {instruction}
-          </p>
-        </div>
-
-        {/* ── 3. THE DASHBOARD: FRETBOARD CARD ────────────────────────── */}
-        <div className="w-full max-w-[1080px] rounded-3xl border border-[#0d2a38] bg-[#02070b]/90 backdrop-blur-md p-6 sm:p-8 shadow-[0_0_50px_rgba(6,182,212,0.06)] mb-8">
-          <HorizontalFretboard
-            chord={chordData}
-            stringStatus={state.stringStatus}
-            anchorFingers={state.anchorFingers}
-            isBlank={!chordData}
-          />
-          {state.experimentalPerString &&
-            (state.stringStatus.includes('buzz') ||
-              state.feedbackText.includes('muted') ||
-              state.feedbackText.includes('buzzing')) && (
-              <div className="mt-2 flex justify-end">
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-amber-950/60 text-amber-300 border border-amber-500/40">
-                  experimental
-                </span>
-              </div>
-            )}
-        </div>
-
-        {/* ── 4. MIC CONTROL & LIVE LISTENING BAR ─────────────────────── */}
-        <div className="flex items-center justify-center gap-6 mt-1">
-          {/* Circular Glowing Outer Pod with White Mic Button */}
-          <div className="relative flex items-center justify-center">
-            {/* Ambient Cyan Halo when listening */}
-            {isListening && (
-              <span className="absolute inset-0 w-20 h-20 -m-1 rounded-full border border-[#38bdf8]/30 animate-ping pointer-events-none" />
-            )}
-
-            {/* Dark pod around white button (as in reference image) */}
-            <div className="w-20 h-20 rounded-full border border-[#0e3b4d] bg-[#02131b] flex items-center justify-center shadow-[0_0_25px_rgba(56,189,248,0.2)]">
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleMic();
-                }}
-                className={`w-14 h-14 rounded-full flex items-center justify-center transition-all duration-300 shadow-md ${
-                  isMicMuted
-                    ? 'bg-[#2a1215] border-2 border-red-500/60'
-                    : isSpeaking
-                    ? 'bg-[#e0f2fe] ring-4 ring-[#38bdf8]/40 animate-pulse'
-                    : 'bg-white hover:scale-105 active:scale-95'
-                }`}
-                title={isMicMuted ? 'Microphone muted. Click to unmute' : 'Click to mute microphone'}
-              >
-                {isMicMuted ? (
-                  <MicOff size={22} className="text-red-500" />
-                ) : (
-                  <BlackMicIcon size={24} />
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Status Text Column */}
-          <div className="flex flex-col">
-            <span
-              className={`text-base font-semibold ${
-                isMicMuted ? 'text-red-400' : 'text-white'
-              }`}
-            >
-              {isMicMuted
-                ? 'Mic muted'
-                : isSpeaking
-                ? 'Zeplin is speaking'
-                : "I'm listening"}
-            </span>
-
-            {isSpeaking ? (
-              <span className="text-sm text-[#7dd3fc] max-w-sm leading-snug">
-                {state.feedbackText || 'Analyzing notes...'}
-              </span>
-            ) : (
-              <span
-                className={`text-sm ${
-                  isMicMuted ? 'text-red-400/70' : 'text-[#38bdf8]'
-                }`}
-              >
-                {isMicMuted
-                  ? 'Click the mic icon to unmute'
-                  : "Play the note when you're ready"}
-              </span>
-            )}
-          </div>
-
-          {/* Right Indicator: Speaking Wave or Idle Dots */}
-          <div className="ml-4 flex items-center">
-            {isSpeaking ? <SpeakingWave /> : <ListeningDots />}
-          </div>
-        </div>
-
-        {/* ── DEV-ONLY AUDIO FILE PLAYER (EXCLUDED FROM PROD BUILDS) ── */}
-        {DEV_AUDIO_FILE_MODE && (
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="mt-6 w-full max-w-2xl rounded-2xl border border-amber-500/40 bg-[#06121a]/95 p-4 text-xs text-slate-200 shadow-lg"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 font-semibold uppercase tracking-wider text-[10px] border border-amber-500/40">
-                  Dev Audio File
-                </span>
-                <input
-                  type="file"
-                  accept=".wav,.ogg,audio/wav,audio/ogg"
-                  data-testid="dev-audio-file-input"
-                  onChange={(e) => setSelectedDevFile(e.target.files?.[0] ?? null)}
-                  className="text-xs text-slate-300 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:bg-[#0e2d3d] file:text-[#38bdf8] file:font-semibold hover:file:bg-[#143e52]"
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  data-testid="dev-audio-play-btn"
-                  disabled={!selectedDevFile}
-                  onClick={() => {
-                    if (selectedDevFile) {
-                      playAudioFile(selectedDevFile);
-                    }
-                  }}
-                  className="px-3 py-1 rounded-lg bg-[#38bdf8] text-[#03060a] font-bold disabled:opacity-40 hover:bg-[#7dd3fc] transition-colors"
-                >
-                  {devAudioPlaying ? 'Restart' : 'Play'}
-                </button>
-                {devAudioPlaying && (
-                  <button
-                    type="button"
-                    onClick={stopAudioFile}
-                    className="px-3 py-1 rounded-lg bg-red-950/80 text-red-300 border border-red-500/40 font-semibold hover:bg-red-900/80 transition-colors"
-                  >
-                    Stop
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="mt-3 max-h-36 overflow-y-auto rounded-xl bg-[#02070b] border border-[#0d2a38] p-2 font-mono text-[11px]">
-              {state.devWorkletEvents.length === 0 ? (
-                <div className="text-slate-500">No worklet events emitted yet.</div>
-              ) : (
-                state.devWorkletEvents.map((ev) => (
-                  <div key={ev.id} className="flex items-center justify-between py-0.5 border-b border-[#0d1e2b]/60 last:border-b-0">
-                    <span className="text-slate-400">onset_ms={ev.onset_ms}</span>
-                    <span className="text-[#38bdf8] font-semibold">{ev.detected_chord}</span>
-                    <span className="text-slate-400">conf={ev.confidence.toFixed(2)}</span>
-                  </div>
-                ))
-              )}
-            </div>
+      <main className="mx-auto max-w-6xl px-5 pb-16 pt-8 sm:px-8">
+        {error && (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-ember/40 bg-ember/5 px-4 py-3 text-sm text-ember/90">
+            <span>{error}</span>
+            <button type="button" onClick={start} className="rounded-full border border-ember/40 px-3 py-1 text-xs">
+              Try again
+            </button>
           </div>
         )}
-      </main>
 
-      {/* ── 5. BOTTOM STATUS BAR / FOOTER ────────────────────────────── */}
-      <footer className="w-full flex items-center justify-between px-8 py-4 border-t border-[#0d1e2b]/60">
-        {/* Left: Glowing Cyan Dot + Tip Slideshow */}
-        <div className="flex items-center gap-2.5 max-w-2xl overflow-hidden">
-          <span className="w-2.5 h-2.5 rounded-full bg-[#38bdf8] shadow-[0_0_8px_#38bdf8] flex-shrink-0" />
-          <p
-            className={`text-xs md:text-sm text-slate-300 transition-opacity duration-300 truncate ${
-              tipVisible ? 'opacity-100' : 'opacity-0'
-            }`}
-          >
-            <span className="font-bold text-white">Tip: </span>
-            <span className="text-[#7dd3fc]">{GUITAR_TIPS[tipIndex]}</span>
-          </p>
+        {/* ── Hero ─────────────────────────────────────────────────────── */}
+        <section className="flex flex-wrap items-end justify-between gap-6">
+          <div className="min-w-0">
+            <p className="text-[10px] font-semibold uppercase tracking-[0.28em] text-amber/80">
+              {step?.exercise === 'chord_transition' ? 'Transition' : 'Single chord'}
+              {step ? ` · step ${step.index + 1} of ${step.total}` : ''}
+            </p>
+            <h1 className="display mt-2 text-[38px] leading-[1.05] sm:text-[52px]">
+              Play the <span className="italic">{chord?.displayName ?? 'chord'}</span>
+            </h1>
+            <p className="mt-2 max-w-xl text-sm leading-relaxed text-ivory/50">{instruction}</p>
+          </div>
+
+          <dl className="flex items-center gap-7">
+            <div>
+              <dt className="text-[10px] uppercase tracking-[0.18em] text-ivory/35">In a row</dt>
+              <dd className="mt-1 text-2xl text-ivory">
+                {inARow}
+                <span className="text-sm text-ivory/30">/{reps}</span>
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[10px] uppercase tracking-[0.18em] text-ivory/35">Clean</dt>
+              <dd className="mt-1 text-2xl text-ivory">
+                {accuracy}
+                <span className="text-sm text-ivory/30">%</span>
+              </dd>
+            </div>
+            <div>
+              <dt className="text-[10px] uppercase tracking-[0.18em] text-ivory/35">Strums</dt>
+              <dd className="mt-1 text-2xl text-ivory">{stats?.strums ?? 0}</dd>
+            </div>
+          </dl>
+        </section>
+
+        {/* ── Board + shape ────────────────────────────────────────────── */}
+        <div className="mt-7 grid gap-5 lg:grid-cols-[minmax(0,1fr)_250px]">
+          <section className="flex flex-col rounded-2xl border border-line bg-surface/60 px-5 py-4 sm:px-7 sm:py-5">
+            <HorizontalFretboard
+              chord={chord}
+              stringStatus={state?.string_status ?? []}
+              anchorFingers={state?.anchor_fingers ?? []}
+            />
+            <div className="mt-auto border-t border-line/60 pt-3">
+              <ChromaRibbon
+                chroma={state?.chroma}
+                chordClasses={chord?.pitchClasses ?? []}
+                detectedClasses={heardClasses}
+              />
+            </div>
+          </section>
+
+          <aside className="rounded-2xl border border-line bg-surface/60 px-5 py-5">
+            {chord ? (
+              <>
+                <div className="flex justify-center">
+                  <ChordDiagram
+                    chord={chord}
+                    stringStatus={state?.string_status ?? []}
+                    anchorFingers={state?.anchor_fingers ?? []}
+                  />
+                </div>
+                <p className="mt-3 text-center text-[11px] text-ivory/40">{chord.subtitle}</p>
+                <ul className="mt-4 space-y-1.5 border-t border-line/60 pt-3 text-[11px] text-ivory/55">
+                  {chord.placements.slice(0, 4).map((pl) => (
+                    <li key={`${pl.string}-${pl.fret}`} className="flex justify-between gap-2">
+                      <span className="capitalize">{pl.fingerName}</span>
+                      <span className="text-ivory/35">
+                        {pl.stringName} · fret {pl.fret}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-3 border-t border-line/60 pt-3 text-[11px] leading-relaxed text-ivory/35">
+                  {chord.reminder}
+                </p>
+              </>
+            ) : (
+              <div className="flex h-full min-h-[200px] items-center justify-center text-center text-xs text-ivory/35">
+                Waiting for the chord library from the server.
+              </div>
+            )}
+          </aside>
         </div>
 
-        {/* Right: Lesson Index + Help Button */}
-        <div className="flex items-center gap-4 flex-shrink-0">
-          <span className="font-mono text-sm tracking-wide text-slate-400">
-            <strong className="text-white font-bold">
-              {String(lessonNum).padStart(2, '0')}
-            </strong>{' '}
-            / {String(totalLessons).padStart(2, '0')}
-          </span>
+        {/* ── The moment ───────────────────────────────────────────────── */}
+        <div className="mt-5">
+          <CoachPanel phase={phase} state={state} chord={chord} onReplay={replayChord} />
+        </div>
+
+        {/* ── Chord picker + path ──────────────────────────────────────── */}
+        <div className="mt-7 flex flex-wrap items-center gap-2">
+          {chordIds.map((id, i) => {
+            const active = id === chordId;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTarget(id)}
+                className={`rounded-full border px-3 py-1.5 text-xs transition ${
+                  active
+                    ? 'border-amber bg-amber/10 text-amber'
+                    : 'border-line text-ivory/50 hover:border-ivory/30 hover:text-ivory/80'
+                }`}
+                title={`${catalog[id].displayName} (${i + 1})`}
+              >
+                {catalog[id].letter}
+              </button>
+            );
+          })}
+          <span className="mx-1 h-4 w-px bg-line" />
           <button
-            onClick={(e) => e.stopPropagation()}
-            className="w-8 h-8 rounded-full border border-[#1e2e3d] bg-[#071118] text-slate-300 hover:text-white hover:border-[#38bdf8] flex items-center justify-center text-xs font-bold transition-colors"
-            title="Help & Shortcuts"
+            type="button"
+            onClick={nextStep}
+            disabled={!connected}
+            className="rounded-full border border-line px-3 py-1.5 text-xs text-ivory/50 transition hover:text-ivory disabled:opacity-30"
           >
-            ?
+            Next step →
           </button>
+        </div>
+
+        {devAudioFile && (
+          <div className="mt-6 rounded-2xl border border-teal/30 bg-teal/5 px-4 py-3">
+            <div className="flex flex-wrap items-center gap-3 text-xs text-ivory/60">
+              <span className="rounded bg-teal/15 px-2 py-0.5 text-[10px] uppercase tracking-[0.16em] text-teal">
+                dev · audio file
+              </span>
+              <input
+                ref={devInput}
+                type="file"
+                accept=".wav,.ogg,audio/wav,audio/ogg"
+                onChange={(e) => { const f = e.target.files?.[0]; if (f) playAudioFile(f); }}
+                className="text-xs file:mr-2 file:rounded-md file:border-0 file:bg-line file:px-2 file:py-1 file:text-ivory/80"
+              />
+              {devAudioPlaying && (
+                <button type="button" onClick={stopAudioFile} className="text-ember/80">stop</button>
+              )}
+              <span className="text-ivory/30">plays the recording through the real detector</span>
+            </div>
+            {devEvents.length > 0 && (
+              <div className="mt-2 max-h-28 overflow-y-auto font-mono text-[10px] text-ivory/45">
+                {devEvents.map((e) => (
+                  <div key={e.id} className="flex justify-between gap-4">
+                    <span>onset {e.onset_ms} ms</span>
+                    <span className="text-teal/80">{e.detected_chord}</span>
+                    <span>{e.confidence.toFixed(2)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="mt-7">
+          <CurriculumRail
+            steps={steps}
+            current={step?.index ?? 0}
+            catalog={catalog}
+            onSelect={setTarget}
+          />
+        </div>
+      </main>
+
+      {/* ── Footer ─────────────────────────────────────────────────────── */}
+      <footer className="border-t border-line/70">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-5 py-3 text-[11px] text-ivory/35 sm:px-8">
+          <div className="flex items-center gap-4">
+            <span className="flex items-center gap-1.5">
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ background: connected ? '#7fb0a8' : 'rgba(243,239,230,0.25)' }}
+              />
+              {connected ? (micOn ? 'listening' : 'mic muted') : 'idle'}
+            </span>
+            <span title="Server decision time; end-to-end adds audio capture and paint">
+              engine {serverP50 ? `${serverP50.toFixed(1)} ms` : '—'}
+              {e2eMs !== null ? ` · round trip ${e2eMs} ms` : ''}
+            </span>
+            {state?.tuning?.calibrated && (
+              <span>
+                tuning {state.tuning.offset_cents > 0 ? '+' : ''}
+                {state.tuning.offset_cents} cents
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-4">
+            <span className="hidden sm:inline">space start/stop · 1–8 chord · R hear it · V sound</span>
+            <button
+              type="button"
+              onClick={() => (connected ? stop() : start())}
+              className="text-ivory/40 transition hover:text-ivory/70"
+            >
+              {connected ? 'Stop session' : 'Start session'}
+            </button>
+          </div>
         </div>
       </footer>
     </div>

@@ -9,6 +9,13 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
+        ink: "#0a0b0d",
+        surface: "#101215",
+        line: "#23262b",
+        ivory: "#f3efe6",
+        amber: "#e9b872",
+        teal: "#7fb0a8",
+        ember: "#d9735f",
         parchment: "#F6F5EE",
         cardbg: "#FFFFFF",
         cardborder: "#E8E4DA",

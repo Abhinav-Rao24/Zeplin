@@ -18,13 +18,33 @@ import (
 
 const groqDefaultTimeout = 8 * time.Second
 
+// llmBaseURL returns the OpenAI-compatible base URL to use. Groq stays the
+// default so existing deployments keep working; LLM_BASE_URL points the same
+// code at any compatible endpoint without a rebuild.
+func llmBaseURL() string {
+	if v := strings.TrimSpace(os.Getenv("LLM_BASE_URL")); v != "" {
+		return v
+	}
+	return "https://api.groq.com/openai/v1"
+}
+
+// llmModel returns the chat model name, preferring LLM_MODEL over GROQ_MODEL.
+func llmModel() string {
+	for _, key := range []string{"LLM_MODEL", "GROQ_MODEL"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			return v
+		}
+	}
+	return "qwen/qwen3.8-27b"
+}
+
 type turnState struct {
 	cancel context.CancelFunc
 }
 
 // Brain coordinates the conversational LLM brain.
 type Brain struct {
-	client  *openai.Client
+	client     *openai.Client
 	store      memory.MemoryStore
 	OnToken    func(ctx context.Context, sessionID string, token string)
 	OnFlush    func(ctx context.Context, sessionID string)
@@ -44,7 +64,7 @@ func NewBrain(ctx context.Context, apiKey string, store memory.MemoryStore) (*Br
 	}
 
 	config := openai.DefaultConfig(apiKey)
-	config.BaseURL = "https://api.groq.com/openai/v1"
+	config.BaseURL = llmBaseURL()
 	client := openai.NewClientWithConfig(config)
 
 	return &Brain{
@@ -101,7 +121,7 @@ Guidelines:
    - If no strum was detected, honestly say you didn't hear one and ask them to strum clearly. Never guess or claim they played the lesson target.
 5. BIOMECHANICS: When advising on muted or buzzing strings, give practical physical tips (arch knuckles, fret right behind the wire, mute unneeded bass strings).`,
 	}
-	
+
 	userMsg := openai.ChatCompletionMessage{
 		Role:    openai.ChatMessageRoleUser,
 		Content: text,
@@ -111,10 +131,7 @@ Guidelines:
 	messages = append(messages, history...)
 	messages = append(messages, userMsg)
 
-	modelName := os.Getenv("GROQ_MODEL")
-	if modelName == "" {
-		modelName = "qwen/qwen3.8-27b"
-	}
+	modelName := llmModel()
 
 	req := openai.ChatCompletionRequest{
 		Model:    modelName,

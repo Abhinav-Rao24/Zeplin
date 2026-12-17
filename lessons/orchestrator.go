@@ -625,6 +625,35 @@ func (o *Orchestrator) SetSpeechActive(sessionID string, active bool) {
 	sess.mu.Unlock()
 }
 
+// Barge-in thresholds. A strum only interrupts Zeplin when it is both loud
+// enough to be the player rather than speaker bleed, and confident enough that
+// the engine agrees it heard a chord. Exposed through /api/status so the client
+// applies exactly the same rule instead of keeping its own copy.
+const (
+	BargeInRmsDBFS       = -28.0
+	BargeInMinConfidence = 0.70
+)
+
+// ClearPendingSpeech drops every queued utterance for all sessions and reports
+// how many were discarded. Used on barge-in so a line queued before the
+// interruption does not start playing after it.
+func (o *Orchestrator) ClearPendingSpeech() int {
+	if o.ttsQueue == nil {
+		return 0
+	}
+	dropped := 0
+	for {
+		if _, ok := o.ttsQueue.TryPop(); !ok {
+			break
+		}
+		dropped++
+	}
+	if dropped > 0 {
+		log.Printf("[Barge-In] Dropped %d queued coaching line(s)", dropped)
+	}
+	return dropped
+}
+
 // ── Chord Event Handler ────────────────────────────────────────────────────
 
 // HandleChordEvent dispatches a confirmed chord detection onto the dedicated fast-path
@@ -664,7 +693,7 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	// If Zeplin is speaking and a genuine physical strum arrives (energy > -28 dBFS and confidence >= 0.70):
 	// Instantly trigger barge-in to stop TTS speech and yield the floor to the instrument.
 	// Low-level speaker bleed transients (< -28 dBFS) are guarded and dropped.
-	if evt.RmsDBFS >= -28.0 && evt.Confidence >= 0.70 {
+	if evt.RmsDBFS >= BargeInRmsDBFS && evt.Confidence >= BargeInMinConfidence {
 		o.TriggerInterrupt(sessionID)
 	}
 

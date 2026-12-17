@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -279,4 +280,46 @@ func TestLocalAPISSEStreamsState(t *testing.T) {
 	if !strings.Contains(string(buf[:n]), "lesson_state_update") {
 		t.Errorf("first frame should carry the lesson state, got %q", string(buf[:n]))
 	}
+}
+
+// A loud, confident strum in local mode must reach the browser as a barge_in
+// frame, so the on-device voice stops even though no server-side audio exists.
+func TestLocalModeBargeInBroadcasts(t *testing.T) {
+	srv, orch := newTestServer(t)
+
+	client := srv.Client()
+	resp, err := client.Get(srv.URL + "/api/session/student-barge/events")
+	if err != nil {
+		t.Fatalf("events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if r, _ := postJSON(t, srv.URL+"/api/session/student-barge/strum", dsp.ChordEvent{
+		Version:       dsp.ChordEventVersion,
+		DetectedChord: "E_Minor",
+		Confidence:    0.94,
+		RmsDBFS:       -18,
+		BassNote:      "E2",
+		OnsetMs:       900,
+	}); r.StatusCode != http.StatusOK {
+		t.Fatalf("strum: %d", r.StatusCode)
+	}
+
+	// Drain SSE frames until the barge_in frame shows up.
+	reader := bufio.NewReader(resp.Body)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read stream: %v", err)
+		}
+		if strings.Contains(line, `"barge_in"`) {
+			if !strings.Contains(line, "dropped_lines") {
+				t.Errorf("barge_in frame should report dropped_lines: %s", line)
+			}
+			return
+		}
+	}
+	t.Fatalf("no barge_in frame arrived")
+	_ = orch
 }

@@ -362,6 +362,21 @@ func (a *LocalAPI) handleSessionSubroutes(w http.ResponseWriter, r *http.Request
 		}
 		a.streamEvents(w, r, id)
 
+	case "talk":
+		if r.Method != http.MethodPost {
+			methodNotAllowed(w, http.MethodPost)
+			return
+		}
+		var body struct {
+			Active bool `json:"active"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&body); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected {\"active\":true|false}"})
+			return
+		}
+		a.orch.SetTalkActive(id, body.Active)
+		writeJSON(w, http.StatusOK, map[string]any{"talk_active": body.Active})
+
 	case "speech":
 		// Speech input needs a recogniser; without Deepgram or a browser STT
 		// bridge this endpoint reports the gap instead of pretending to listen.

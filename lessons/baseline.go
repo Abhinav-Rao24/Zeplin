@@ -22,7 +22,7 @@ type stringBaselineEntry struct {
 }
 
 type chordBaselineEntry struct {
-	Chord   string                `json:"chord"`
+	Chord   string                 `json:"chord"`
 	Strings [6]stringBaselineEntry `json:"strings"`
 }
 

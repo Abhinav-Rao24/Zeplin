@@ -121,6 +121,16 @@ type LessonSession struct {
 	LastErrorKind    coach.Kind
 	LastCue          *dsp.CoachLine
 
+	// LastChordOnset is when the detector last heard a strum. Speech-to-text is
+	// suppressed for a window after it so a strum is never transcribed.
+	LastChordOnset time.Time
+	// TalkActive is true while the student holds the push-to-talk key.
+	TalkActive bool
+	// VerifiedTurn is true while the agent is answering a final, high-confidence
+	// transcript. Only then may a conversational turn suppress chord coaching:
+	// a hallucinated partial must never switch the coaching off.
+	VerifiedTurn bool
+
 	// TuningOffsetCents is the measured offset at session start (±cents from A=440)
 	TuningOffsetCents float64
 	TuningCalibrated  bool

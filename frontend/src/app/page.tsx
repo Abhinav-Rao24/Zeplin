@@ -29,6 +29,7 @@ export default function ZeplinPage() {
     serverP50, e2eMs, summary, voiceOn, demo,
     start, stop, toggleMic, setVoice, setTarget, nextStep, replayChord, endSession,
     devAudioFile, devAudioPlaying, devEvents, playAudioFile, stopAudioFile, voiceNote,
+    talkHeld, setTalk,
   } = p;
   const devInput = React.useRef<HTMLInputElement>(null);
 
@@ -138,6 +139,23 @@ export default function ZeplinPage() {
             >
               {voiceOn ? 'sound' : 'muted'}
             </button>
+
+            {mode === 'livekit' && (
+              <button
+                type="button"
+                onPointerDown={() => void setTalk(true)}
+                onPointerUp={() => void setTalk(false)}
+                onPointerLeave={() => talkHeld && void setTalk(false)}
+                onKeyDown={(e) => { if (e.key === 't' || e.key === 'T') void setTalk(true); }}
+                onKeyUp={(e) => { if (e.key === 't' || e.key === 'T') void setTalk(false); }}
+                className={`rounded-full border px-3 py-1.5 text-[11px] uppercase tracking-[0.14em] transition ${
+                  talkHeld ? 'border-amber bg-amber/15 text-amber' : 'border-line text-ivory/55 hover:text-ivory'
+                }`}
+                title="Hold to talk (T). The microphone keeps listening for chords either way."
+              >
+                {talkHeld ? 'listening…' : 'hold to talk'}
+              </button>
+            )}
 
             <button
               type="button"

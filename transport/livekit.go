@@ -16,6 +16,7 @@ import (
 	"github.com/Abhinav-Rao24/Zeplin/lessons"
 	"github.com/Abhinav-Rao24/Zeplin/stt"
 	"github.com/Abhinav-Rao24/Zeplin/tts"
+	"github.com/Abhinav-Rao24/Zeplin/voicegate"
 	"github.com/aflyingHusky/go-webrtcvad"
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/pion/opus"
@@ -148,6 +149,8 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 	}
 
 	// Interrupt function to immediately halt active TTS playback and Groq inference
+	gates := voicegate.Default()
+
 	triggerInterrupt := func(targetSession string) {
 		if sm.Is(StateListening) {
 			return
@@ -192,13 +195,15 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 					}
 
 					var (
-						transcriptMu      sync.Mutex
-						interimTimer      *time.Timer
-						hardLimitTimer    *time.Timer
-						pendingText       string
-						activeTurnID      uint64
-						lastFinalizedText string
-						turnStartedAt     time.Time
+						transcriptMu       sync.Mutex
+						lastVoiceAt        time.Time
+						speechSegmentStart time.Time
+						interimTimer       *time.Timer
+						hardLimitTimer     *time.Timer
+						pendingText        string
+						sttSpeechMs        int
+						activeTurnID       uint64
+						lastFinalizedText  string
 					)
 
 					finalizeAndDispatchTurn := func(text string) {
@@ -238,7 +243,6 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						activeTurnID++
 						thisTurnID := activeTurnID
 						lastFinalizedText = text
-						turnStartedAt = time.Now()
 
 						if sm.Is(StateSpeaking) || sm.Is(StateThinking) {
 							localInterrupt()
@@ -268,12 +272,16 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							if sm.Is(StateThinking) {
 								sm.Set(StateListening)
 							}
+							// The turn is over: coaching may speak again.
+							if orch != nil {
+								orch.SetVerifiedTurn(sessionID, false)
+							}
 							log.Printf("[Brain] Turn ended (TurnID=%d). Agent state: %s", tID, sm.Get())
 						}(text, thisTurnID)
 					}
 
 					// Instantiate STT engine per participant.
-					sttEngine, err := stt.NewDeepgramStreamSTT(deepgramAPIKey, func(transcript string, isFinal bool) {
+					sttEngine, err := stt.NewDeepgramStreamSTT(deepgramAPIKey, func(transcript string, isFinal bool, confidence float64) {
 						transcript = strings.TrimSpace(transcript)
 						if transcript == "" {
 							return
@@ -281,6 +289,44 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 
 						transcriptMu.Lock()
 						defer transcriptMu.Unlock()
+
+						// Voice gates: a strum must never become a transcript, a
+						// partial must never become a turn, and a low-confidence
+						// final must never interrupt the agent.
+						sinceChord := time.Duration(-1)
+						talkHeld := false
+						if orch != nil {
+							sinceChord = orch.SinceChordOnset(sessionID)
+							talkHeld = orch.TalkActive(sessionID)
+						}
+						accept, barge := gates.Accept(voicegate.Transcript{
+							SpeechStartedAt:        speechSegmentStart,
+							AgentStartedSpeakingAt: sm.SpeakingSince(),
+							IsFinal:                isFinal,
+							Confidence:             confidence,
+							DurationMs:             sttSpeechMs,
+							TalkHeld:               talkHeld,
+							PushToTalk:             gates.PushToTalkDefault,
+							AgentBusy:              sm.IsSpeakingOrThinking(),
+							SinceChordOnset:        sinceChord,
+						})
+						if !accept {
+							log.Printf("[VoiceGate] Dropped transcript (final=%t conf=%.2f dur=%dms sinceChord=%v talk=%t): %q",
+								isFinal, confidence, sttSpeechMs, sinceChord, talkHeld, transcript)
+							return
+						}
+						if barge {
+							log.Printf("[Barge-In] Verified %s transcript (conf=%.2f) interrupting: %q",
+								map[bool]string{true: "final", false: "push-to-talk"}[isFinal], confidence, transcript)
+							localInterrupt()
+							sm.Set(StateListening)
+							if orch != nil && isFinal && confidence >= gates.BargeInMinConfidence {
+								orch.SetVerifiedTurn(sessionID, true)
+							}
+						}
+						if isFinal && orch != nil {
+							orch.SetVerifiedTurn(sessionID, confidence >= gates.BargeInMinConfidence)
+						}
 
 						// 1. Utterance Deduplication:
 						// If this transcript corresponds to the already finalized utterance,
@@ -318,22 +364,9 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							return
 						}
 
-						// 3. Barge-In Text Guard for Interim Transcripts:
-						// Only trigger barge-in during StateSpeaking/StateThinking if:
-						// - At least 600ms have elapsed since turn start (grace period)
-						// - Transcript is NOT acoustic echo
-						if sm.Is(StateSpeaking) || sm.Is(StateThinking) {
-							if isEcho {
-								log.Printf("[Echo Guard] Dropped interim STT (acoustic echo of recent TTS): %q", transcript)
-								return
-							}
-							if time.Since(turnStartedAt) < 600*time.Millisecond {
-								// In grace period right after agent started response, ignore stray interim triggers
-								return
-							}
-							log.Printf("[Barge-In] Confirmed new speech word from STT: %q", transcript)
-							localInterrupt()
-						}
+						// Interim transcripts no longer interrupt anything on their
+						// own: barge-in is decided by the gates above, which require
+						// push-to-talk or a confident final.
 
 						// 4. Decoupled 750ms Text Stability Timer:
 						// Tracks transcript text ONLY. If words have not changed from pendingText, let the timer keep ticking down.
@@ -419,7 +452,6 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 					// Tracks stationary background noise (coolers, fans, AC) during non-speech intervals using EMA.
 					rmsFloor := 150.0
 					const emaAlpha = 0.05 // Exponential Moving Average smoothing factor (~1s time constant)
-					var lastVoiceAt time.Time
 
 					// RTP read loop: decodes Opus directly to 16kHz PCM → sends to Deepgram STT & WebRTC VAD.
 					go func() {
@@ -501,19 +533,22 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 								// When listening: 2.5x ambient noise floor (minimum 250 RMS)
 								// When speaking:  3.5x ambient noise floor (minimum 450 RMS) to prevent self-interruption
 								minRms := int(rmsFloor * 2.5)
-								if minRms < 250 {
-									minRms = 250
+								if minRms < gates.VADMinRMS {
+									minRms = gates.VADMinRMS
 								}
 								if isSpeaking {
 									minRms = int(rmsFloor * 3.5)
-									if minRms < 450 {
-										minRms = 450
+									if minRms < gates.VADMinRMS {
+										minRms = gates.VADMinRMS
 									}
 								}
 
 								isRealVoice := activeVoice && rms >= minRms
 
 								if isRealVoice {
+									if consecutivePositive == 0 {
+										speechSegmentStart = time.Now()
+									}
 									lastVoiceAt = time.Now()
 									consecutivePositive++
 									if consecutivePositive == 1 {
@@ -521,7 +556,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 									}
 									// Require sustained vocal energy (>= 3 frames / 60ms) before flagging speech active,
 									// preventing brief guitar pick transients from prematurely suppressing chord detection.
-									if orch != nil && consecutivePositive >= 3 {
+									if orch != nil && gates.SpeechActive(consecutivePositive, 20) {
 										orch.SetSpeechActive(sessionID, true)
 									}
 
@@ -530,36 +565,54 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 									// because speaker acoustic bleed directly trips raw VAD without echo cancellation.
 									// Barge-in during speech is handled exclusively by confirmed STT words (barge-in guard above).
 									// When Listening: 3 frames (60 ms) flags speech active.
-									if !isSpeaking && !sm.Is(StateThinking) && consecutivePositive >= 3 {
+									if !isSpeaking && !sm.Is(StateThinking) && gates.SpeechActive(consecutivePositive, 20) {
 										// Local VAD confirmed speech starting during listening state.
 									}
 								} else {
-									if orch != nil && consecutivePositive > 0 {
-										orch.SetSpeechActive(sessionID, false)
+									// Hangover: hold the segment open across the gaps
+									// between words so a talking voice cannot leak
+									// chord events between syllables.
+									if !lastVoiceAt.IsZero() && time.Since(lastVoiceAt) >= time.Duration(gates.SpeechHangoverMs)*time.Millisecond {
+										if orch != nil && consecutivePositive > 0 {
+											orch.SetSpeechActive(sessionID, false)
+										}
+										consecutivePositive = 0
 									}
-									consecutivePositive = 0
 								}
 							}
 
 							// ── 2. Server-Side Audio Gating for STT ──────────────────────────────
-							// Stream to Deepgram STT only while real voice was detected (plus a 900ms
-							// hangover window so Deepgram's 500ms endpointing finalizes cleanly),
-							// preventing ambient room noise from causing STT hallucinations.
-							// Also suppress speaker bleed during agent playback unless RMS > 800.
-							isAgentSpeaking := sm.Is(StateSpeaking)
-							inEchoTail := sm.TimeSinceSpoke() < 250*time.Millisecond
-							isDeliberateBargeIn := rms > 800
+							// Two conditions, both required. The voice window is the VAD's own
+							// verdict: stream only while real voice was detected, plus a hangover
+							// window so Deepgram's endpointing can finalise a word cleanly, which
+							// keeps ambient room noise from reaching STT as a hallucinated turn.
+							// The gate then applies the policy in voicegate: no speaker bleed
+							// unless the energy is a deliberate barge-in, no speech that started
+							// before the chord, and push-to-talk when the client uses it.
 							inVoiceWindow := !lastVoiceAt.IsZero() && time.Since(lastVoiceAt) < 900*time.Millisecond
-
-							shouldSendToSTT := inVoiceWindow
-							if (isAgentSpeaking || inEchoTail) && !isDeliberateBargeIn {
-								shouldSendToSTT = false
+							sinceChord := time.Duration(-1)
+							talkHeld := false
+							if orch != nil {
+								sinceChord = orch.SinceChordOnset(sessionID)
+								talkHeld = orch.TalkActive(sessionID)
 							}
+							shouldSendToSTT := gates.SendToSTT(voicegate.Frame{
+								RMS:             rms,
+								VADActive:       inVoiceWindow,
+								AgentSpeaking:   sm.Is(StateSpeaking),
+								InEchoTail:      sm.TimeSinceSpoke() < 250*time.Millisecond,
+								SinceChordOnset: sinceChord,
+								TalkHeld:        talkHeld,
+								PushToTalk:      gates.PushToTalkDefault,
+							})
 
 							if shouldSendToSTT {
 								if _, err := sttEngine.Write(pcm16Bytes); err != nil {
 									log.Printf("Error writing PCM to Deepgram: %v", err)
 								}
+								sttSpeechMs += 20
+							} else if sttSpeechMs > 0 && sinceChord >= 0 && sinceChord < time.Duration(gates.ChordOnsetSuppressMs)*time.Millisecond {
+								sttSpeechMs = 0
 							}
 						}
 					}()
@@ -587,6 +640,12 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 		roomName = "voice-agent-room"
 	}
 
+	// Known environment issue, documented in docs/voice-path.md rather than
+	// silenced: on WSL2 and dual-stack laptops pion gathers IPv6 host candidates
+	// the browser cannot reach, ICE logs socket failures and connects only after
+	// a slow fallback. The workaround is to give the container a routable IPv4
+	// address or to run LiveKit on the host; the SDK entry point used here does
+	// not expose a SettingEngine to pin network types.
 	room, err := lksdk.ConnectToRoom(url, lksdk.ConnectInfo{
 		APIKey:              apiKey,
 		APISecret:           apiSecret,
@@ -807,4 +866,3 @@ func transitionToListening(sm *AgentStateMachine, registry *TelemetryRegistry) {
 		sm.Set(StateListening)
 	}
 }
-

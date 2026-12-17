@@ -262,7 +262,6 @@ func (r *TelemetryRegistry) GetActiveTelemetry() *SessionTelemetry {
 	return r.sessions[r.activeSessionID]
 }
 
-
 // RecordFirstAudioFrame records the first audio frame for whichever session is currently generating.
 func (r *TelemetryRegistry) RecordFirstAudioFrame() {
 	r.mu.RLock()

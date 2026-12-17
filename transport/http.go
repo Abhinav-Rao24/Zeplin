@@ -13,6 +13,7 @@ import (
 	"github.com/Abhinav-Rao24/Zeplin/config"
 	"github.com/Abhinav-Rao24/Zeplin/lessons"
 	"github.com/Abhinav-Rao24/Zeplin/memory"
+	"github.com/Abhinav-Rao24/Zeplin/voicegate"
 	"github.com/livekit/protocol/auth"
 )
 
@@ -160,6 +161,15 @@ func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 			// build that cannot hear words. Served from lessons.Copy so the
 			// wording lives in one place.
 			"voice_note": lessons.Copy{VoiceInput: cfg.Features.STT}.GuitarOnlyNote(),
+			// Voice gate thresholds, so they are visible instead of magic.
+			"voice_gates": map[string]any{
+				"vad_min_rms":             voicegate.Default().VADMinRMS,
+				"speech_hold_ms":          voicegate.Default().SpeechHoldMs,
+				"chord_onset_suppress_ms": voicegate.Default().ChordOnsetSuppressMs,
+				"barge_in_min_confidence": voicegate.Default().BargeInMinConfidence,
+				"min_utterance_ms":        voicegate.Default().MinUtteranceMs,
+				"push_to_talk_default":    voicegate.Default().PushToTalkDefault,
+			},
 		})
 	})
 

@@ -35,6 +35,7 @@ export interface PracticeHook {
   devAudioFile: boolean;
   devAudioPlaying: boolean;
   voiceNote: string | null;
+  talkHeld: boolean;
   start: () => Promise<void>;
   stop: () => void;
   toggleMic: () => Promise<void>;
@@ -45,6 +46,7 @@ export interface PracticeHook {
   endSession: () => Promise<void>;
   playAudioFile: (file: File) => Promise<void>;
   stopAudioFile: () => void;
+  setTalk: (active: boolean) => Promise<void>;
   devEvents: { id: number; onset_ms: number; detected_chord: string; confidence: number }[];
 }
 
@@ -68,6 +70,7 @@ export function usePractice(): PracticeHook {
   const [voiceOn, setVoiceOn] = useState(true);
   const [devAudioPlaying, setDevAudioPlaying] = useState(false);
   const [voiceNote, setVoiceNote] = useState<string | null>(null);
+  const [talkHeld, setTalkHeld] = useState(false);
   const [devEvents, setDevEvents] = useState<{ id: number; onset_ms: number; detected_chord: string; confidence: number }[]>([]);
   const bufferSource = useRef<AudioBufferSourceNode | null>(null);
   const devSeq = useRef(0);
@@ -493,6 +496,28 @@ export function usePractice(): PracticeHook {
     src.start(0);
   }, [start, stopAudioFile]);
 
+  // Push-to-talk: the microphone stays open for chord detection, but speech
+  // recognition only runs while this is held. The server owns the gate; this
+  // only reports intent.
+  const setTalk = useCallback(async (active: boolean) => {
+    setTalkHeld(active);
+    if (!connected) return;
+    try {
+      if (room.current && room.current.state === LiveKit.ConnectionState.Connected) {
+        room.current.localParticipant.publishData(
+          new TextEncoder().encode(JSON.stringify({ event: active ? 'talk_start' : 'talk_stop' })),
+          { reliable: true }
+        );
+      } else {
+        await fetch(`/api/session/${encodeURIComponent(sessionId.current)}/talk`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ active }),
+        });
+      }
+    } catch { /* the gate is server-side; a missed event only means no speech */ }
+  }, [connected]);
+
   const replayChord = useCallback(() => {
     const id = state?.target_chord;
     if (!id || typeof window === 'undefined') return;
@@ -566,8 +591,8 @@ export function usePractice(): PracticeHook {
 
   return {
     phase, connected, micOn, error, state, catalog, steps, features, mode,
-    serverP50, e2eMs, summary, voiceOn, demo, devAudioFile, devAudioPlaying, devEvents, voiceNote,
+    serverP50, e2eMs, summary, voiceOn, demo, devAudioFile, devAudioPlaying, devEvents, voiceNote, talkHeld,
     start, stop, toggleMic, setVoice: setVoiceOn, setTarget, nextStep, replayChord, endSession,
-    playAudioFile, stopAudioFile,
+    playAudioFile, stopAudioFile, setTalk,
   };
 }

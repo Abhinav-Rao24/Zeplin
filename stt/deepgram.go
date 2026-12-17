@@ -17,7 +17,7 @@ const sttConnectTimeout = 3 * time.Second
 
 // deepgramCallback implements msginterfaces.LiveMessageCallback
 type deepgramCallback struct {
-	onTranscript    func(transcript string, isFinal bool)
+	onTranscript func(transcript string, isFinal bool, confidence float64)
 }
 
 func (c *deepgramCallback) Open(or *msginterfaces.OpenResponse) error { return nil }
@@ -28,7 +28,11 @@ func (c *deepgramCallback) Message(mr *msginterfaces.MessageResponse) error {
 		if transcript != "" {
 			log.Printf("[Deepgram STT] (isFinal: %t): %q", mr.IsFinal, transcript)
 			if c.onTranscript != nil {
-				c.onTranscript(transcript, mr.IsFinal)
+				conf := 0.0
+				if mr.Channel.Alternatives[0].Confidence > 0 {
+					conf = mr.Channel.Alternatives[0].Confidence
+				}
+				c.onTranscript(transcript, mr.IsFinal, conf)
 			} else {
 				fmt.Printf("[Live Transcript] (final: %t) %s\n", mr.IsFinal, transcript)
 			}
@@ -36,10 +40,10 @@ func (c *deepgramCallback) Message(mr *msginterfaces.MessageResponse) error {
 	}
 	return nil
 }
-func (c *deepgramCallback) Metadata(md *msginterfaces.MetadataResponse) error { return nil }
+func (c *deepgramCallback) Metadata(md *msginterfaces.MetadataResponse) error            { return nil }
 func (c *deepgramCallback) SpeechStarted(ssr *msginterfaces.SpeechStartedResponse) error { return nil }
-func (c *deepgramCallback) UtteranceEnd(ur *msginterfaces.UtteranceEndResponse) error { return nil }
-func (c *deepgramCallback) Close(cr *msginterfaces.CloseResponse) error { return nil }
+func (c *deepgramCallback) UtteranceEnd(ur *msginterfaces.UtteranceEndResponse) error    { return nil }
+func (c *deepgramCallback) Close(cr *msginterfaces.CloseResponse) error                  { return nil }
 func (c *deepgramCallback) Error(er *msginterfaces.ErrorResponse) error {
 	log.Printf("[Deepgram Error] %v", er.ErrMsg)
 	return nil
@@ -55,7 +59,7 @@ type DeepgramStreamSTT struct {
 
 // NewDeepgramStreamSTT creates and starts a new Deepgram live transcription session
 // with a 3s connection timeout and one jittered retry.
-func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, isFinal bool)) (*DeepgramStreamSTT, error) {
+func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, isFinal bool, confidence float64)) (*DeepgramStreamSTT, error) {
 	if apiKey == "" {
 		return nil, fmt.Errorf("deepgram STT API key is missing")
 	}

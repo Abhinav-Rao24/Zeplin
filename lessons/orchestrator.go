@@ -628,6 +628,43 @@ func (o *Orchestrator) SetTargetChord(sessionID, chordName string) {
 	o.publishState(sess, dsp.ChordEvent{}, msg)
 }
 
+// SetTalkActive records whether the student is holding push-to-talk.
+func (o *Orchestrator) SetTalkActive(sessionID string, active bool) {
+	sess := o.GetOrCreateSession(sessionID)
+	sess.mu.Lock()
+	sess.TalkActive = active
+	sess.mu.Unlock()
+}
+
+// TalkActive reports whether push-to-talk is held for a session.
+func (o *Orchestrator) TalkActive(sessionID string) bool {
+	sess := o.GetOrCreateSession(sessionID)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	return sess.TalkActive
+}
+
+// SetVerifiedTurn marks whether the agent is answering a transcript that passed
+// the voice gates.
+func (o *Orchestrator) SetVerifiedTurn(sessionID string, verified bool) {
+	sess := o.GetOrCreateSession(sessionID)
+	sess.mu.Lock()
+	sess.VerifiedTurn = verified
+	sess.mu.Unlock()
+}
+
+// SinceChordOnset reports how long ago the last strum was heard, or -1 when no
+// strum has been heard in this session yet.
+func (o *Orchestrator) SinceChordOnset(sessionID string) time.Duration {
+	sess := o.GetOrCreateSession(sessionID)
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	if sess.LastChordOnset.IsZero() {
+		return -1
+	}
+	return time.Since(sess.LastChordOnset)
+}
+
 // SetSpeechActive sets the VAD gate for chord suppression.
 // While speech is active, chord events are silently dropped to prevent
 // vocal formants from polluting the chromagram analysis.
@@ -710,6 +747,10 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 		o.TriggerInterrupt(sessionID)
 	}
 
+	sess.mu.Lock()
+	sess.LastChordOnset = time.Now()
+	sess.mu.Unlock()
+
 	target := sess.ActiveTarget()
 	targetDef := ChordByName(target)
 	onsetMs := eventOnsetMs(evt)
@@ -767,7 +808,13 @@ func (o *Orchestrator) handleChordEventFast(sessionID string, evt dsp.ChordEvent
 	o.mu.Lock()
 	checker := o.stateChecker
 	o.mu.Unlock()
-	if checker != nil && checker.IsSpeakingOrThinking() {
+	sess.mu.Lock()
+	verifiedTurn := sess.VerifiedTurn
+	sess.mu.Unlock()
+	// Only a turn that came from a real, final, confident transcript may hold
+	// the coaching back. A hallucinated partial used to switch coaching off for
+	// the rest of the session.
+	if checker != nil && checker.IsSpeakingOrThinking() && verifiedTurn {
 		log.Printf("[Orchestrator] Chord verbal feedback suppressed (conversational turn active): %s", evt.DetectedChord)
 		// Still update visual fretboard status silently without spoken critique
 		o.publishState(sess, evt, "")

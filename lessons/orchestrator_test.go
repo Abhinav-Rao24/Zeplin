@@ -308,8 +308,8 @@ func TestStrumTelemetryWindowAndMutedDetection(t *testing.T) {
 
 	// Strum 2: Low confidence E_Minor (triggers muted B string index 4 detection)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
-		Version:       dsp.ChordEventVersion,
-		DetectedChord: "E_Minor",
+		Version:               dsp.ChordEventVersion,
+		DetectedChord:         "E_Minor",
 		Confidence:            0.84,
 		BassNote:              "E2",
 		StringBandEnergy:      []float64{0.18, 0.16, 0.15, 0.14, 0.004, 0.13},
@@ -397,8 +397,8 @@ func TestMutedStringPhysicalDiagnosis(t *testing.T) {
 
 	// Strum G Major with muted B string (confidence 0.74 < 0.78 threshold)
 	orch.HandleChordEvent(sessionID, dsp.ChordEvent{
-		Version:       dsp.ChordEventVersion,
-		DetectedChord: "G_Major",
+		Version:               dsp.ChordEventVersion,
+		DetectedChord:         "G_Major",
 		Confidence:            0.81,
 		BassNote:              "G2",
 		StringBandEnergy:      []float64{0.19, 0.15, 0.15, 0.14, 0.004, 0.12},
@@ -1417,5 +1417,3 @@ func TestConcurrentSetTargetChordAndFastPathRace(t *testing.T) {
 
 	wg.Wait()
 }
-
-

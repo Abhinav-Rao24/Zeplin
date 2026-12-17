@@ -38,7 +38,7 @@ func TestTelemetryJitterAccumulator(t *testing.T) {
 
 	// We push frames with specific mock intervals
 	s.RecordOutboundPush()
-	
+
 	// Simulate 21ms interval
 	time.Sleep(21 * time.Millisecond)
 	s.RecordOutboundPush()
@@ -100,12 +100,12 @@ func TestPrintSampleCard(t *testing.T) {
 	// Generate a mock telemetry profile for demonstration/verification
 	s := &SessionTelemetry{sessionID: "prod-session-evaluation"}
 	s.StartThinking()
-	
+
 	// Mock some realistic values
 	s.mu.Lock()
 	s.ttft = 142 * time.Millisecond
 	s.ttfa = 224 * time.Millisecond
-	
+
 	// Simulate 10 frames with varying intervals around 20ms baseline
 	intervals := []float64{20.2, 19.8, 20.5, 19.5, 21.0, 19.0, 20.1, 19.9, 20.3, 19.7}
 	s.frameCount = int64(len(intervals))

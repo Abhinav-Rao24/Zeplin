@@ -198,6 +198,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						transcriptMu       sync.Mutex
 						lastVoiceAt        time.Time
 						speechSegmentStart time.Time
+						sustainedVoiceMs   int
 						interimTimer       *time.Timer
 						hardLimitTimer     *time.Timer
 						pendingText        string
@@ -299,7 +300,15 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							sinceChord = orch.SinceChordOnset(sessionID)
 							talkHeld = orch.TalkActive(sessionID)
 						}
+						var recentSpeech []string
+						if ttsEngine != nil {
+							recentSpeech = splitRecentSpeech(ttsEngine.RecentSpokenText())
+						}
 						accept, barge := gates.Accept(voicegate.Transcript{
+							Transcript:             transcript,
+							RecentSpeech:           recentSpeech,
+							AgentSpeaking:          sm.Is(StateSpeaking),
+							SustainedVoice:         sustainedVoiceMs >= gates.SpeechHoldMs,
 							SpeechStartedAt:        speechSegmentStart,
 							AgentStartedSpeakingAt: sm.SpeakingSince(),
 							IsFinal:                isFinal,
@@ -310,19 +319,21 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							AgentBusy:              sm.IsSpeakingOrThinking(),
 							SinceChordOnset:        sinceChord,
 						})
-						if !accept {
-							log.Printf("[VoiceGate] Dropped transcript (final=%t conf=%.2f dur=%dms sinceChord=%v talk=%t): %q",
-								isFinal, confidence, sttSpeechMs, sinceChord, talkHeld, transcript)
-							return
-						}
+						echo := gates.Echo(transcript, recentSpeech)
+						log.Printf("[VoiceGate] decision=%s final=%t conf=%.2f dur=%dms echo=%.2f agentSpeaking=%t sustained=%dms sinceChord=%v talk=%t: %q",
+							map[bool]string{true: "accept", false: "drop"}[accept], isFinal, confidence,
+							sttSpeechMs, echo.Similarity, sm.Is(StateSpeaking), sustainedVoiceMs, sinceChord, talkHeld, transcript)
 						if barge {
-							log.Printf("[Barge-In] Verified %s transcript (conf=%.2f) interrupting: %q",
-								map[bool]string{true: "final", false: "push-to-talk"}[isFinal], confidence, transcript)
+							log.Printf("[Barge-In] Verified %s transcript (conf=%.2f, echo=%.2f) interrupting: %q",
+								map[bool]string{true: "final", false: "push-to-talk"}[isFinal], confidence, echo.Similarity, transcript)
 							localInterrupt()
 							sm.Set(StateListening)
-							if orch != nil && isFinal && confidence >= gates.BargeInMinConfidence {
+							if orch != nil {
 								orch.SetVerifiedTurn(sessionID, true)
 							}
+						}
+						if !accept {
+							return
 						}
 						if isFinal && orch != nil {
 							orch.SetVerifiedTurn(sessionID, confidence >= gates.BargeInMinConfidence)
@@ -578,9 +589,11 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 								if isRealVoice {
 									if consecutivePositive == 0 {
 										speechSegmentStart = time.Now()
+										sustainedVoiceMs = 0
 									}
 									lastVoiceAt = time.Now()
 									consecutivePositive++
+									sustainedVoiceMs += 20
 									if consecutivePositive == 1 {
 										log.Printf("[VAD] Voice detected from %s (RMS: %d, speaking: %t)", sessionID, rms, isSpeaking)
 									}
@@ -607,6 +620,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 											orch.SetSpeechActive(sessionID, false)
 										}
 										consecutivePositive = 0
+										sustainedVoiceMs = 0
 									}
 								}
 							}
@@ -861,4 +875,25 @@ func transitionToListening(sm *AgentStateMachine, registry *TelemetryRegistry) {
 	} else {
 		sm.Set(StateListening)
 	}
+}
+
+// splitRecentSpeech turns the TTS engine's recent text buffer into individual
+// lines, newest first, for the echo fingerprint.
+func splitRecentSpeech(recent string) []string {
+	if strings.TrimSpace(recent) == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(recent, func(r rune) bool {
+		return r == '\n' || r == '.' || r == '!' || r == '?'
+	})
+	out := make([]string, 0, len(parts))
+	for i := len(parts) - 1; i >= 0; i-- {
+		if p := strings.TrimSpace(parts[i]); p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
 }

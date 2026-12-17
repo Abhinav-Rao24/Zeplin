@@ -11,7 +11,10 @@
 // through /api/status so the numbers are visible instead of magic.
 package voicegate
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Gates are the thresholds. One struct, one default, one place to change them.
 type Gates struct {
@@ -43,6 +46,9 @@ type Gates struct {
 	// BargeInMinSpeechMs is how long a new speech segment must last before it may
 	// cut the agent off.
 	BargeInMinSpeechMs int
+	// EchoSimilarityFloor is the content-word overlap above which a transcript is
+	// treated as the agent's own voice coming back through the speakers.
+	EchoSimilarityFloor float64
 }
 
 // Default returns the shipped thresholds.
@@ -57,7 +63,89 @@ func Default() Gates {
 		PushToTalkDefault:    true,
 		SpeechHangoverMs:     700,
 		BargeInMinSpeechMs:   250,
+		EchoSimilarityFloor:  0.6,
 	}
+}
+
+// Echo is the decision about whether a transcript is the agent hearing itself.
+type Echo struct {
+	Drop       bool
+	Similarity float64
+	Matched    string
+}
+
+// stopWords are ignored when comparing content, so "do you hear me" is not
+// matched against a line that merely contains those words.
+var stopWords = map[string]bool{
+	"the": true, "a": true, "an": true, "and": true, "or": true, "to": true,
+	"of": true, "is": true, "it": true, "in": true, "on": true, "for": true,
+	"you": true, "i": true, "me": true, "my": true, "your": true, "do": true,
+	"does": true, "did": true, "can": true, "will": true, "be": true, "that": true,
+	"this": true, "so": true, "we": true, "let": true, "us": true, "its": true,
+}
+
+func contentWords(s string) []string {
+	var out []string
+	for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		if len(w) >= 2 && !stopWords[w] {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+// Echo decides whether a transcript is the agent's own speech returning through
+// the microphone. It compares content words against the most recent spoken
+// lines, so it covers barge-in as well as turn dispatch: an echo must never do
+// either.
+func (g Gates) Echo(transcript string, recent []string) Echo {
+	cand := contentWords(transcript)
+	if len(cand) == 0 {
+		return Echo{}
+	}
+	best := Echo{}
+	for _, line := range recent {
+		ref := contentWords(line)
+		if len(ref) == 0 {
+			continue
+		}
+		set := make(map[string]bool, len(ref))
+		for _, w := range ref {
+			set[w] = true
+		}
+		hits := 0
+		for _, w := range cand {
+			if set[w] {
+				hits++
+			}
+		}
+		sim := float64(hits) / float64(len(cand))
+		if sim > best.Similarity {
+			best = Echo{Similarity: sim, Matched: line}
+		}
+	}
+	// A two-word content phrase repeated verbatim from a recent line is a strong
+	// echo signal even when the transcript is short or the rest is hallucinated:
+	// "Welcome back" out of "Welcome back, take a look at the fretboard" is the
+	// agent hearing itself, not a student saying hello.
+	if !best.Drop {
+		norm := " " + strings.Join(contentWords(transcript), " ") + " "
+		for _, line := range recent {
+			words := contentWords(line)
+			for i := 0; i+1 < len(words); i++ {
+				if strings.Contains(norm, " "+words[i]+" "+words[i+1]+" ") {
+					best.Drop = true
+					best.Similarity = 1
+					best.Matched = line
+					return best
+				}
+			}
+		}
+	}
+	best.Drop = best.Similarity >= g.EchoSimilarityFloor
+	return best
 }
 
 // Frame describes one 20 ms slice of microphone audio.
@@ -118,6 +206,16 @@ type Transcript struct {
 	PushToTalk             bool
 	AgentBusy              bool // speaking or thinking
 	SinceChordOnset        time.Duration
+	// AgentSpeaking is true only while the agent is emitting audio. Half duplex:
+	// no transcript becomes a turn then, because the microphone is hearing the
+	// agent through the speakers.
+	AgentSpeaking bool
+	// SustainedVoice is true when the VAD has held above threshold long enough to
+	// be a person talking over the agent, which is what allows a barge-in.
+	SustainedVoice bool
+	// Transcript and RecentSpeech feed the echo fingerprint.
+	Transcript   string
+	RecentSpeech []string
 }
 
 // Accept reports whether a transcript becomes a conversational turn, and
@@ -136,6 +234,16 @@ func (g Gates) Accept(t Transcript) (turn bool, bargeIn bool) {
 		t.SpeechStartedAt.After(t.AgentStartedSpeakingAt) &&
 		time.Since(t.SpeechStartedAt) >= time.Duration(g.BargeInMinSpeechMs)*time.Millisecond
 
+	echo := g.Echo(t.Transcript, t.RecentSpeech)
+	if echo.Drop {
+		return false, false
+	}
+	// Half duplex while the agent speaks: audio is still transcribed so a real
+	// interruption can be recognised, but it never becomes a turn.
+	if t.AgentSpeaking {
+		return false, bargeAllowed && t.SustainedVoice && t.IsFinal &&
+			t.Confidence >= g.BargeInMinConfidence
+	}
 	if t.IsFinal {
 		if t.Confidence < g.BargeInMinConfidence && t.AgentBusy {
 			// A low-confidence final may still be a turn, but it must not cut the

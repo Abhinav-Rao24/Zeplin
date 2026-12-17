@@ -151,3 +151,68 @@ func TestThresholdsAreSane(t *testing.T) {
 		t.Errorf("confidence floor %v is not a probability", g.BargeInMinConfidence)
 	}
 }
+
+// The bug from his 00:42 log: the app transcribed its own greeting and answered
+// it as his turn.
+func TestOwnSpeechIsNotATurn(t *testing.T) {
+	g := Default()
+	recent := []string{
+		"Welcome back",
+		"Take a look at the fretboard and give it a strum whenever you are ready",
+	}
+	echo := g.Echo("Welcome back. Do you hear me? Hello? Hello?", recent)
+	if !echo.Drop {
+		t.Fatalf("transcript of our own greeting must be dropped, similarity %.2f", echo.Similarity)
+	}
+	turn, barge := g.Accept(Transcript{
+		Transcript:      "Welcome back. Do you hear me? Hello? Hello?",
+		RecentSpeech:    recent,
+		IsFinal:         true,
+		Confidence:      0.95,
+		DurationMs:      2000,
+		AgentBusy:       false,
+		SinceChordOnset: 5 * time.Second,
+	})
+	if turn || barge {
+		t.Fatalf("an echo must never become a turn or an interruption (turn=%v barge=%v)", turn, barge)
+	}
+}
+
+func TestRealSpeechIsNotEcho(t *testing.T) {
+	g := Default()
+	recent := []string{"Try E minor again, and let the shape settle before the strum"}
+	if echo := g.Echo("my wrist is hurting a bit", recent); echo.Drop {
+		t.Fatalf("unrelated speech was flagged as echo at %.2f", echo.Similarity)
+	}
+}
+
+// Half duplex: while the agent speaks, a transcript is not a turn even when it
+// is confident, and only sustained voice may interrupt.
+func TestHalfDuplexWhileAgentSpeaks(t *testing.T) {
+	g := Default()
+	agentStart := time.Now().Add(-2 * time.Second)
+	newSpeech := time.Now().Add(-500 * time.Millisecond)
+	base := Transcript{
+		Transcript:             "stop for a second",
+		IsFinal:                true,
+		Confidence:             0.93,
+		DurationMs:             900,
+		AgentBusy:              true,
+		AgentSpeaking:          true,
+		SpeechStartedAt:        newSpeech,
+		AgentStartedSpeakingAt: agentStart,
+		SinceChordOnset:        5 * time.Second,
+	}
+	turn, barge := g.Accept(base)
+	if turn {
+		t.Fatal("no transcript may become a turn while the agent is speaking")
+	}
+	if barge {
+		t.Fatal("without sustained voice it must not interrupt either")
+	}
+	base.SustainedVoice = true
+	turn, barge = g.Accept(base)
+	if turn || !barge {
+		t.Fatalf("sustained speech over the agent: turn=%v barge=%v, want false/true", turn, barge)
+	}
+}

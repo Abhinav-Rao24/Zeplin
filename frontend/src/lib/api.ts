@@ -95,6 +95,7 @@ export interface StatusResponse {
   mode: 'local' | 'livekit';
   api_version: number;
   barge_in?: { rms_dbfs: number; confidence: number };
+  voice_note?: string;
 }
 
 export interface ApiChord {

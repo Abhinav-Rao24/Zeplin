@@ -28,7 +28,7 @@ export default function ZeplinPage() {
     phase, connected, micOn, error, state, catalog, steps, mode,
     serverP50, e2eMs, summary, voiceOn, demo,
     start, stop, toggleMic, setVoice, setTarget, nextStep, replayChord, endSession,
-    devAudioFile, devAudioPlaying, devEvents, playAudioFile, stopAudioFile,
+    devAudioFile, devAudioPlaying, devEvents, playAudioFile, stopAudioFile, voiceNote,
   } = p;
   const devInput = React.useRef<HTMLInputElement>(null);
 
@@ -125,7 +125,7 @@ export default function ZeplinPage() {
                   : 'Running without cloud keys: coaching is spoken on this device'
               }
             >
-              {mode === 'livekit' ? 'voice on' : 'on-device'}
+              {mode === 'livekit' ? 'voice on' : 'on-device · guitar only'}
             </span>
 
             <button
@@ -261,6 +261,9 @@ export default function ZeplinPage() {
         {/* ── The moment ───────────────────────────────────────────────── */}
         <div className="mt-5">
           <CoachPanel phase={phase} state={state} chord={chord} onReplay={replayChord} />
+          {voiceNote && (
+            <p className="cue-in mt-2 px-1 text-[11px] text-ivory/40">{voiceNote}</p>
+          )}
         </div>
 
         {/* ── Chord picker + path ──────────────────────────────────────── */}

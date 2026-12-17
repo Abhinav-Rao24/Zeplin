@@ -419,6 +419,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 					// Tracks stationary background noise (coolers, fans, AC) during non-speech intervals using EMA.
 					rmsFloor := 150.0
 					const emaAlpha = 0.05 // Exponential Moving Average smoothing factor (~1s time constant)
+					var lastVoiceAt time.Time
 
 					// RTP read loop: decodes Opus directly to 16kHz PCM → sends to Deepgram STT & WebRTC VAD.
 					go func() {
@@ -471,27 +472,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 								pcm16Bytes[2*i+1] = byte(s >> 8)
 							}
 
-							// ── 1. Server-Side Audio Gating for STT (Speaker Loop Prevention) ───────
-							// If the agent is speaking or in the 250ms acoustic decay tail following speech:
-							// Do NOT stream speaker audio to Deepgram STT, which would cause an infinite echo loop.
-							// EXCEPTION: If the user speaks with high vocal energy (RMS > 800), allow it
-							// through as a deliberate vocal barge-in interrupt.
-							isAgentSpeaking := sm.Is(StateSpeaking)
-							inEchoTail := sm.TimeSinceSpoke() < 250*time.Millisecond
-							isDeliberateBargeIn := rms > 800
-
-							shouldSendToSTT := true
-							if (isAgentSpeaking || inEchoTail) && !isDeliberateBargeIn {
-								shouldSendToSTT = false
-							}
-
-							if shouldSendToSTT {
-								if _, err := sttEngine.Write(pcm16Bytes); err != nil {
-									log.Printf("Error writing PCM to Deepgram: %v", err)
-								}
-							}
-
-							// 2. Feed exact 640-byte (20 ms at 16kHz) chunks to WebRTC VAD
+							// 1. Feed exact 640-byte (20 ms at 16kHz) chunks to WebRTC VAD
 							vadBuffer = append(vadBuffer, pcm16Bytes...)
 							for len(vadBuffer) >= 640 {
 								chunk := vadBuffer[:640]
@@ -533,6 +514,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 								isRealVoice := activeVoice && rms >= minRms
 
 								if isRealVoice {
+									lastVoiceAt = time.Now()
 									consecutivePositive++
 									if consecutivePositive == 1 {
 										log.Printf("[VAD] Voice detected from %s (RMS: %d, speaking: %t)", sessionID, rms, isSpeaking)
@@ -556,6 +538,27 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 										orch.SetSpeechActive(sessionID, false)
 									}
 									consecutivePositive = 0
+								}
+							}
+
+							// ── 2. Server-Side Audio Gating for STT ──────────────────────────────
+							// Stream to Deepgram STT only while real voice was detected (plus a 900ms
+							// hangover window so Deepgram's 500ms endpointing finalizes cleanly),
+							// preventing ambient room noise from causing STT hallucinations.
+							// Also suppress speaker bleed during agent playback unless RMS > 800.
+							isAgentSpeaking := sm.Is(StateSpeaking)
+							inEchoTail := sm.TimeSinceSpoke() < 250*time.Millisecond
+							isDeliberateBargeIn := rms > 800
+							inVoiceWindow := !lastVoiceAt.IsZero() && time.Since(lastVoiceAt) < 900*time.Millisecond
+
+							shouldSendToSTT := inVoiceWindow
+							if (isAgentSpeaking || inEchoTail) && !isDeliberateBargeIn {
+								shouldSendToSTT = false
+							}
+
+							if shouldSendToSTT {
+								if _, err := sttEngine.Write(pcm16Bytes); err != nil {
+									log.Printf("Error writing PCM to Deepgram: %v", err)
 								}
 							}
 						}

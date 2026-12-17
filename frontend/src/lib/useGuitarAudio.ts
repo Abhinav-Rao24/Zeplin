@@ -236,6 +236,11 @@ export function useGuitarAudio() {
             console.error('Failed to publish audio track:', pubErr);
           }
 
+          // Unlock browser audio playback (required by Chrome/Edge autoplay policy)
+          room.startAudio().catch((err) => {
+            console.warn('[LiveKit] room.startAudio() deferred until user gesture:', err);
+          });
+
           // Single handshake with target chord
           setTimeout(() => {
             try {
@@ -254,10 +259,23 @@ export function useGuitarAudio() {
         // Attach agent voice track (Deepgram TTS via LiveKit)
         room.on(LiveKit.RoomEvent.TrackSubscribed, (track: LiveKit.RemoteTrack) => {
           if (track.kind === LiveKit.Track.Kind.Audio) {
-            const el = track.attach();
+            const el = track.attach() as HTMLAudioElement;
             el.autoplay = true;
+            el.muted = false;
+            el.volume = 1.0;
+            el.dataset.zeplinAudio = 'true';
             document.body.appendChild(el);
+            el.play().catch((err) => {
+              console.warn('[LiveKit] Audio play() blocked; calling room.startAudio():', err);
+              room.startAudio().catch(() => {});
+            });
             console.log('[LiveKit] Agent audio track attached to DOM and playing.');
+          }
+        });
+
+        room.on(LiveKit.RoomEvent.TrackUnsubscribed, (track: LiveKit.RemoteTrack) => {
+          if (track.kind === LiveKit.Track.Kind.Audio) {
+            track.detach().forEach((el) => el.remove());
           }
         });
 
@@ -402,6 +420,7 @@ export function useGuitarAudio() {
       roomRef.current.disconnect();
       roomRef.current = null;
     }
+    document.querySelectorAll('audio[data-zeplin-audio="true"]').forEach((el) => el.remove());
     if (audioCtxRef.current) {
       audioCtxRef.current.close();
       audioCtxRef.current = null;

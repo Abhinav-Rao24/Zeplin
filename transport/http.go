@@ -156,6 +156,10 @@ func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 				"rms_dbfs":   lessons.BargeInRmsDBFS,
 				"confidence": lessons.BargeInMinConfidence,
 			},
+			// One plain line the UI shows once if the student tries to talk in a
+			// build that cannot hear words. Served from lessons.Copy so the
+			// wording lives in one place.
+			"voice_note": lessons.Copy{VoiceInput: cfg.Features.STT}.GuitarOnlyNote(),
 		})
 	})
 

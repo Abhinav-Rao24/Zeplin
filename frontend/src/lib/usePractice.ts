@@ -34,6 +34,7 @@ export interface PracticeHook {
   demo: boolean;
   devAudioFile: boolean;
   devAudioPlaying: boolean;
+  voiceNote: string | null;
   start: () => Promise<void>;
   stop: () => void;
   toggleMic: () => Promise<void>;
@@ -66,6 +67,7 @@ export function usePractice(): PracticeHook {
   const [summary, setSummary] = useState<SessionStats | null>(null);
   const [voiceOn, setVoiceOn] = useState(true);
   const [devAudioPlaying, setDevAudioPlaying] = useState(false);
+  const [voiceNote, setVoiceNote] = useState<string | null>(null);
   const [devEvents, setDevEvents] = useState<{ id: number; onset_ms: number; detected_chord: string; confidence: number }[]>([]);
   const bufferSource = useRef<AudioBufferSourceNode | null>(null);
   const devSeq = useRef(0);
@@ -85,6 +87,10 @@ export function usePractice(): PracticeHook {
   const captureAt = useRef<number>(0);
   const voiceOnRef = useRef(true);
   const bargeRef = useRef<{ rms_dbfs: number; confidence: number }>({ ...BARGE_IN_DEFAULTS });
+  const voiceNoteRef = useRef<string>('');
+  const voiceNoteShown = useRef(false);
+  const lastChordAt = useRef(0);
+  const analyser = useRef<AnalyserNode | null>(null);
   const demoRef = useRef(false);
 
   const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
@@ -107,6 +113,7 @@ export function usePractice(): PracticeHook {
         setFeatures(status.features);
         setMode(status.mode);
         bargeRef.current = bargeInThresholds(status) as { rms_dbfs: number; confidence: number };
+        voiceNoteRef.current = status.voice_note ?? '';
         setCatalog(buildCatalog(chords.chords as ApiChord[]));
         setSteps(curriculum.steps);
       } catch {
@@ -191,6 +198,13 @@ export function usePractice(): PracticeHook {
       stream.current = mic;
       const source = ctx.createMediaStreamSource(mic);
       source.connect(node);
+      // A separate analyser watches the raw mic level. It is only used to tell
+      // "sustained voice, no chord" from "a strum", so the app can say once that
+      // it cannot hear words in this mode.
+      const an = ctx.createAnalyser();
+      an.fftSize = 2048;
+      source.connect(an);
+      analyser.current = an;
       const raw = mic.getAudioTracks()[0];
       track.current = new LiveKit.LocalAudioTrack(raw, undefined, true);
       setMicOn(true);
@@ -223,6 +237,7 @@ export function usePractice(): PracticeHook {
     node.port.onmessage = async (e) => {
       const msg = e.data;
       if (msg.event !== 'chord_detected') return;
+      lastChordAt.current = performance.now();
       if (shouldBargeIn(msg, bargeRef.current)) shutUp();
       if (devAudioFile) {
         setDevEvents((prev) => [
@@ -282,6 +297,7 @@ export function usePractice(): PracticeHook {
     node.port.onmessage = (e) => {
       const msg = e.data;
       if (msg.event !== 'chord_detected') return;
+      lastChordAt.current = performance.now();
       if (shouldBargeIn(msg, bargeRef.current)) shutUp();
       const now = performance.now();
       const changed = msg.detected_chord !== lastSent.current.chord;
@@ -506,6 +522,37 @@ export function usePractice(): PracticeHook {
     setTimeout(() => ctx.close().catch(() => {}), 2600);
   }, [catalog, state?.target_chord]);
 
+  // If the student talks to a build that cannot hear words, say so once.
+  // Sustained energy with no chord event is the signal: a strum is transient and
+  // always produces a chord event, speech or singing does not.
+  useEffect(() => {
+    if (!connected || features.stt || !analyser.current) return;
+    const buf = new Float32Array(analyser.current.fftSize);
+    let sustainedSince = 0;
+    const id = setInterval(() => {
+      const an = analyser.current;
+      if (!an) return;
+      an.getFloatTimeDomainData(buf);
+      let sum = 0;
+      for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+      const rms = Math.sqrt(sum / buf.length);
+      const now = performance.now();
+      const loud = rms > 0.03;
+      const quietFor = now - lastChordAt.current > 1200;
+      if (loud && quietFor) {
+        if (!sustainedSince) sustainedSince = now;
+        if (now - sustainedSince > 1200 && !voiceNoteShown.current && voiceNoteRef.current) {
+          voiceNoteShown.current = true;
+          setVoiceNote(voiceNoteRef.current);
+          setTimeout(() => setVoiceNote(null), 9000);
+        }
+      } else if (!loud) {
+        sustainedSince = 0;
+      }
+    }, 250);
+    return () => clearInterval(id);
+  }, [connected, features.stt]);
+
   // A demo link starts itself; it is how the app is shown without a guitar.
   const autoStarted = useRef(false);
   useEffect(() => {
@@ -519,7 +566,7 @@ export function usePractice(): PracticeHook {
 
   return {
     phase, connected, micOn, error, state, catalog, steps, features, mode,
-    serverP50, e2eMs, summary, voiceOn, demo, devAudioFile, devAudioPlaying, devEvents,
+    serverP50, e2eMs, summary, voiceOn, demo, devAudioFile, devAudioPlaying, devEvents, voiceNote,
     start, stop, toggleMic, setVoice: setVoiceOn, setTarget, nextStep, replayChord, endSession,
     playAudioFile, stopAudioFile,
   };

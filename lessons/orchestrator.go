@@ -111,6 +111,7 @@ type Orchestrator struct {
 	llmTimeout           time.Duration
 	perStringDiagnostics bool
 	policy               coach.Policy
+	voiceInput           bool
 	latency              *LatencyTracker
 	mode                 string
 	droppedLateReplies   atomic.Int64
@@ -120,6 +121,25 @@ type Orchestrator struct {
 	// OnInterrupt is invoked when a genuine physical strum arrives while the agent is speaking
 	OnInterrupt func(sessionID string)
 }
+
+// SetVoiceInput declares whether this build can hear words. Every spoken line
+// is chosen from it, so a build without speech recognition never invites a
+// reply it cannot hear.
+func (o *Orchestrator) SetVoiceInput(enabled bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.voiceInput = enabled
+}
+
+// VoiceInput reports whether speech recognition is available.
+func (o *Orchestrator) VoiceInput() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.voiceInput
+}
+
+// copy returns the script for the current build.
+func (o *Orchestrator) copy() Copy { return Copy{VoiceInput: o.VoiceInput()} }
 
 // SetStateChecker wires the agent conversational state checker.
 func (o *Orchestrator) SetStateChecker(checker AgentStateChecker) {
@@ -456,13 +476,8 @@ func (o *Orchestrator) StartSession(sessionID string) {
 	sess.lastGreetingAt = time.Now()
 	o.mu.Unlock()
 
-	var greeting string
 	_, _, currIdx := sess.SnapshotStep()
-	if currIdx > 0 {
-		greeting = fmt.Sprintf("Welcome back! Take a look at the fretboard and give it a strum whenever you're ready.")
-	} else {
-		greeting = "Hey! I'm Zeplin, your guitar co-pilot. Check out the chord diagram on screen and strum when you feel ready."
-	}
+	greeting := o.copy().Greeting(currIdx > 0)
 
 	o.speak(greeting)
 	o.publishState(sess, dsp.ChordEvent{}, greeting)
@@ -520,7 +535,7 @@ func (o *Orchestrator) AdvanceChord(sessionID string) {
 	// 2. Move curriculum forward
 	advanced := sess.AdvanceStep()
 	if !advanced {
-		msg := "You've already completed all beginner chords — amazing work!"
+		msg := o.copy().FinalStep()
 		o.speak(msg)
 		o.publishState(sess, dsp.ChordEvent{}, msg)
 		return
@@ -553,11 +568,9 @@ func (o *Orchestrator) AdvanceChord(sessionID string) {
 	if nextDef != nil {
 		targetDisplay = nextDef.DisplayName
 	}
-	msg := fmt.Sprintf("Moving on to %s. Check the diagram and strum when ready.", targetDisplay)
+	msg := o.copy().NextChord(targetDisplay)
 	if shouldSpeakAnchor {
-		if cue := FormatAnchorCue(nextStep.TargetChord, nextStep.SecondChord); cue != "" {
-			msg = fmt.Sprintf("Moving on to %s to %s. %s", targetDisplay, displayName(nextStep.SecondChord), cue)
-		}
+		msg = o.copy().NextTransition(targetDisplay, displayName(nextStep.SecondChord), FormatAnchorCue(nextStep.TargetChord, nextStep.SecondChord))
 	}
 	o.speak(msg)
 	o.publishState(sess, dsp.ChordEvent{}, msg)
@@ -610,7 +623,7 @@ func (o *Orchestrator) SetTargetChord(sessionID, chordName string) {
 	// 3. Restore saved progress for newly targeted chord
 	o.restoreChordProgress(sess)
 
-	msg := fmt.Sprintf("Switching to %s. Strum all strings cleanly.", def.DisplayName)
+	msg := o.copy().SwitchChord(def.DisplayName)
 	o.speak(msg)
 	o.publishState(sess, dsp.ChordEvent{}, msg)
 }
@@ -923,7 +936,7 @@ func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEven
 			if tr != nil && tr.ToChord == evt.DetectedChord && tr.LastMs > 0 {
 				msg = formatTransitionCoaching(tr, def.DisplayName)
 			} else {
-				msg = fmt.Sprintf("Good. Now switch to %s.", def.DisplayName)
+				msg = o.copy().NextTransition(displayName(evt.DetectedChord), def.DisplayName, "")
 			}
 			o.speak(msg)
 			o.publishState(sess, evt, msg)
@@ -940,7 +953,7 @@ func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEven
 		}
 		nextDef := ChordByName(nextStep.TargetChord)
 		if nextDef != nil {
-			msg := fmt.Sprintf("Excellent! Now let's learn %s.", nextDef.DisplayName)
+			msg := o.copy().LearnedChord(nextDef.DisplayName)
 			sess.mu.Lock()
 			shouldSpeakAnchor := nextStep.Exercise == ExerciseTransition && !sess.AnchorCueSpoken
 			if shouldSpeakAnchor {
@@ -948,16 +961,13 @@ func (o *Orchestrator) onExerciseComplete(sess *LessonSession, evt dsp.ChordEven
 			}
 			sess.mu.Unlock()
 			if shouldSpeakAnchor {
-				if cue := FormatAnchorCue(nextStep.TargetChord, nextStep.SecondChord); cue != "" {
-					msg = fmt.Sprintf("Excellent! Now let's switch between %s and %s. %s",
-						nextDef.DisplayName, displayName(nextStep.SecondChord), cue)
-				}
+				msg = o.copy().LearnedTransition(nextDef.DisplayName, displayName(nextStep.SecondChord), FormatAnchorCue(nextStep.TargetChord, nextStep.SecondChord))
 			}
 			o.speak(msg)
 			o.publishState(sess, evt, msg)
 		}
 	} else {
-		o.speak("You've completed all the beginner chords. Excellent work!")
+		o.speak(o.copy().AllDone())
 		o.publishState(sess, evt, "All done!")
 	}
 }
@@ -1120,13 +1130,9 @@ func (o *Orchestrator) HandleTuningCalibration(sessionID string, evt dsp.TuningC
 	log.Printf("[Tuning] %s at %.1f Hz → offset %.1f cents", evt.Note, evt.Hz, offsetCents)
 
 	if math.Abs(offsetCents) > 20 {
-		direction := "flat"
-		if offsetCents > 0 {
-			direction = "sharp"
-		}
-		o.speak(fmt.Sprintf("Your guitar is about %.0f cents %s. Tune it before we start.", math.Abs(offsetCents), direction))
+		o.speak(o.copy().TuningResult(math.Abs(offsetCents), offsetCents < 0))
 	} else {
-		o.speak("Tuning looks good. Let's begin!")
+		o.speak(o.copy().TuningOK())
 	}
 }
 

@@ -94,6 +94,7 @@ export interface StatusResponse {
   missing_keys?: string[];
   mode: 'local' | 'livekit';
   api_version: number;
+  barge_in?: { rms_dbfs: number; confidence: number };
 }
 
 export interface ApiChord {

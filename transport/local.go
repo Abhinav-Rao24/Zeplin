@@ -123,6 +123,18 @@ func NewLocalAPI(orch *lessons.Orchestrator, store *memory.SQLiteStore, features
 		})
 		orch.SetTTSRunnerIfUnset(&lineSink{hub: hub})
 		orch.SetMode("local")
+		// Local mode has no server-side audio to cut, but it does own the queue
+		// of lines waiting to be spoken. On barge-in, drop them and tell the
+		// browser to stop whatever it is saying right now.
+		orch.SetInterruptHandler(func(sessionID string) {
+			dropped := orch.ClearPendingSpeech()
+			hub.broadcastJSON(map[string]any{
+				"event":         "barge_in",
+				"session_id":    sessionID,
+				"dropped_lines": dropped,
+				"at":            time.Now().UnixMilli(),
+			})
+		})
 	}
 	return api
 }

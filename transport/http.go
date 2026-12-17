@@ -152,6 +152,10 @@ func ServeClient(cfg HTTPServerConfig, clientFS fs.FS) {
 			"missing_keys": cfg.MissingKeys,
 			"mode":         mode,
 			"api_version":  3,
+			"barge_in": map[string]any{
+				"rms_dbfs":   lessons.BargeInRmsDBFS,
+				"confidence": lessons.BargeInMinConfidence,
+			},
 		})
 	})
 

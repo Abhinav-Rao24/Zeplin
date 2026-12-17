@@ -13,6 +13,7 @@ import {
   StatusResponse,
 } from './api';
 import { buildCatalog, Chord } from './catalog';
+import { shouldBargeIn, bargeInThresholds, BARGE_IN_DEFAULTS } from './bargeIn';
 
 export type Phase = 'idle' | 'starting' | 'listening' | 'coaching' | 'error';
 
@@ -83,6 +84,7 @@ export function usePractice(): PracticeHook {
   const coachTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const captureAt = useRef<number>(0);
   const voiceOnRef = useRef(true);
+  const bargeRef = useRef<{ rms_dbfs: number; confidence: number }>({ ...BARGE_IN_DEFAULTS });
   const demoRef = useRef(false);
 
   const params = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
@@ -104,6 +106,7 @@ export function usePractice(): PracticeHook {
         if (cancelled) return;
         setFeatures(status.features);
         setMode(status.mode);
+        bargeRef.current = bargeInThresholds(status) as { rms_dbfs: number; confidence: number };
         setCatalog(buildCatalog(chords.chords as ApiChord[]));
         setSteps(curriculum.steps);
       } catch {
@@ -122,6 +125,16 @@ export function usePractice(): PracticeHook {
     u.pitch = 1;
     window.speechSynthesis.cancel();
     window.speechSynthesis.speak(u);
+  }, []);
+
+  // Barge-in: the player strummed over Zeplin, so stop talking now. The rule is
+  // the server's (published at /api/status) and it is applied here on the same
+  // audio block, so local mode cuts off as fast as the voice path does.
+  const shutUp = useCallback(() => {
+    if (typeof window === 'undefined' || !window.speechSynthesis) return;
+    if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+      window.speechSynthesis.cancel();
+    }
   }, []);
 
   // ── Apply one server state to the screen ─────────────────────────────────
@@ -202,6 +215,7 @@ export function usePractice(): PracticeHook {
       try {
         const data = JSON.parse(msg.data);
         if (data.event === 'state' && data.state) applyState(data.state);
+        if (data.event === 'barge_in') shutUp();
       } catch { /* ignore malformed frames */ }
     };
     es.onerror = () => { /* EventSource retries on its own */ };
@@ -209,6 +223,7 @@ export function usePractice(): PracticeHook {
     node.port.onmessage = async (e) => {
       const msg = e.data;
       if (msg.event !== 'chord_detected') return;
+      if (shouldBargeIn(msg, bargeRef.current)) shutUp();
       if (devAudioFile) {
         setDevEvents((prev) => [
           { id: ++devSeq.current, onset_ms: Number(msg.onset_ms) || 0,
@@ -228,7 +243,7 @@ export function usePractice(): PracticeHook {
         setError('A strum could not be scored. The server may have restarted.');
       }
     };
-  }, [applyState, devAudioFile]);
+  }, [applyState, devAudioFile, shutUp]);
 
   // ── LiveKit transport: same graph, audio and events over WebRTC ──────────
   const connectLiveKit = useCallback(async (node: AudioWorkletNode) => {
@@ -267,6 +282,7 @@ export function usePractice(): PracticeHook {
     node.port.onmessage = (e) => {
       const msg = e.data;
       if (msg.event !== 'chord_detected') return;
+      if (shouldBargeIn(msg, bargeRef.current)) shutUp();
       const now = performance.now();
       const changed = msg.detected_chord !== lastSent.current.chord;
       if (!changed && now - lastSent.current.at < 250) return;
@@ -278,7 +294,7 @@ export function usePractice(): PracticeHook {
     };
 
     await r.connect(data.url, data.token);
-  }, [applyState, features]);
+  }, [applyState, features, shutUp]);
 
   // ── Demo: a scripted session so the app can be shown without a guitar ────
   const runDemo = useCallback(async () => {

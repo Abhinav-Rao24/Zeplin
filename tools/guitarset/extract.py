@@ -56,7 +56,7 @@ def frames(signal):
     return signal[idx]
 
 
-def analyse(signal):
+def analyse(signal, variant="worklet"):
     fr = frames(signal)
     win = 0.5 * (1 - np.cos(2 * np.pi * np.arange(FFT) / (FFT - 1)))
     mag = np.abs(np.fft.rfft(fr * win, n=FFT, axis=1)).astype(np.float32)
@@ -69,6 +69,31 @@ def analyse(signal):
     freqs = np.fft.rfftfreq(FFT, 1.0 / SR).astype(np.float32)
     denom = mag.sum(axis=1) + 1e-9
     centroid = (mag * freqs).sum(axis=1) / denom
+
+    if variant == "log":
+        # A conventional log-compressed chroma, for one purpose only: measuring
+        # how much of the template matcher's weakness is the front end rather
+        # than the model. Wider band, no noise floor, log compression.
+        bh = SR / FFT
+        lo2 = int(np.ceil(65.0 / bh))
+        hi2 = int(np.floor(2000.0 / bh))
+        band2 = np.log1p(1000.0 * mag[:, lo2:hi2])
+        hz2 = np.arange(lo2, hi2) * bh
+        pc2 = np.round(12 * np.log2(hz2 / F_C0)).astype(int) % 12
+        chroma2 = np.zeros((mag.shape[0], 12), dtype=np.float32)
+        for c in range(12):
+            chroma2[:, c] = band2[:, pc2 == c].sum(axis=1)
+        n2 = np.linalg.norm(chroma2, axis=1, keepdims=True)
+        chroma2 = np.divide(chroma2, n2, out=np.zeros_like(chroma2), where=n2 > 1e-10)
+        part2 = np.sort(chroma2, axis=1)[:, ::-1]
+        tot2 = part2.sum(axis=1)
+        return {
+            "chroma": chroma2,
+            "rms_dbfs": rms_dbfs.astype(np.float32),
+            "centroid_hz": centroid.astype(np.float32),
+            "harmonic_ratio": np.where(tot2 > 1e-6, part2[:, :3].sum(axis=1) / np.maximum(tot2, 1e-9), 0.0).astype(np.float32),
+            "times": ((np.arange(chroma2.shape[0]) * HOP) / SR).astype(np.float32),
+        }
 
     # Chroma (worklet computeChroma)
     bin_hz = SR / FFT
@@ -107,6 +132,7 @@ def main():
     ap.add_argument("--audio-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--variant", default="worklet", choices=["worklet", "log"])
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -123,7 +149,7 @@ def main():
         except Exception as exc:  # noqa: BLE001
             print(json.dumps({"skip": name, "reason": str(exc)}), flush=True)
             continue
-        feat = analyse(sig)
+        feat = analyse(sig, args.variant)
         np.savez_compressed(out, **feat)
         done += 1
         print(json.dumps({"file": name, "frames": int(feat["chroma"].shape[0]),

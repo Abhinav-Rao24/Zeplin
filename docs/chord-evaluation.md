@@ -30,24 +30,34 @@ repeat the work and so the mistakes stay visible.
    cannot possibly label measures the corpus, not the system. `--comping-only`
    restricts evaluation to the 180 strummed accompaniment excerpts.
 
-## First pass (not to be quoted)
+3. **Vocabulary built from a dict with enharmonics.** `PITCH_CLASS` holds both
+   spellings (`Db` and `C#`), so the label list came out 35 names long against 24
+   templates: the baseline was labelling its predictions with the wrong names and
+   scored 0.076 instead of 0.191. Canonical roots only now.
 
-180 comping excerpts, leave-one-player-out, 12 epochs, train stride 3:
+## Current numbers (still not final)
+
+180 comping excerpts, leave-one-player-out, 12 epochs, train stride 3, worklet
+chroma:
 
 | System | root (mean / median) | majmin (mean / median) | mirex (mean / median) |
 | --- | --- | --- | --- |
-| trained classifier | 0.349 / 0.331 | 0.294 / 0.251 | 0.294 / 0.251 |
-| template matcher | 0.076 / 0.056 | 0.063 / 0.040 | 0.063 / 0.040 |
+| trained classifier | 0.349 / 0.331 | 0.293 / 0.251 | 0.293 / 0.251 |
+| template matcher | 0.191 / 0.143 | 0.133 / 0.084 | 0.133 / 0.084 |
+
+Same run with a conventional log-compressed chroma (65–2000 Hz, no noise floor),
+which exists only to show how much is front end versus model: baseline 0.104,
+model 0.352 — the model is insensitive to the front end, the template matcher is
+not.
 
 ## Why these numbers are not yet trustworthy
 
-- **The baseline is implausibly low.** A chroma template matcher on real guitar
-  audio should sit near the published 0.541 root, not 0.076. Something in the
-  harness is wrong: the most likely candidates are (a) reference/audio time
-  alignment, (b) scoring silent frames as wrong where the annotation still names
-  a chord, (c) the chroma fold or the template normalisation diverging from the
-  worklet's. Until the baseline reproduces something in the published range, no
-  delta between it and the model means anything.
+- **The baseline is still below the published 0.541 root** (0.191 here). Three
+  explanations are left and they need separating: no temporal smoothing (the
+  matcher decides frame by frame, published baselines smooth over chords), silent
+  frames scored as wrong where the annotation still names a chord, and the
+  worklet's deliberately crude chroma. The log-chroma run suggests the third is
+  not the main one.
 - **The model is underfit by construction**: one hidden linear layer, 12 epochs,
   every third frame. It needs the numbers from a converged run before it is
   compared to anything.

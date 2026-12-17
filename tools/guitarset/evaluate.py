@@ -50,7 +50,10 @@ PITCH_CLASS = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4, "F": 
 # every frame out of vocabulary, so the evaluation vocabulary is the standard
 # maj/min set (12 roots x {maj, min} + N) and the eight open chords are reported
 # separately as a subset.
-MAJMIN_NAMES = [f"{n}:maj" for n in PITCH_CLASS] + [f"{n}:min" for n in PITCH_CLASS] + ["N"]
+# Canonical roots only: PITCH_CLASS holds enharmonic spellings (Db and C#, and
+# so on), which would make this vocabulary 35 names against 24 templates.
+CANONICAL_ROOTS = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+MAJMIN_NAMES = [f"{n}:maj" for n in CANONICAL_ROOTS] + [f"{n}:min" for n in CANONICAL_ROOTS] + ["N"]
 MAJMIN_INDEX = {n: i for i, n in enumerate(MAJMIN_NAMES)}
 
 NAMES = MAJMIN_NAMES

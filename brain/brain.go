@@ -75,6 +75,50 @@ func NewBrain(ctx context.Context, apiKey string, store memory.MemoryStore) (*Br
 }
 
 // ProcessTurn processes a finalized transcript turn: reads memory, runs Groq stream, and persists conversation.
+// Budget for one spoken turn. A spoken answer is 15-30 words, so 160 tokens of
+// reply is generous, and the whole turn is kept well inside the 1000 TPM cap.
+const (
+	historyKeepMessages   = 4
+	historyMessageCharCap = 240
+	replyTokenCap         = 160
+)
+
+// trimHistory keeps the newest messages and caps each one's length. The store
+// returns the whole session, which grows without bound across a practice run.
+func trimHistory(history []openai.ChatCompletionMessage, keep, charCap int) []openai.ChatCompletionMessage {
+	if keep <= 0 || len(history) <= keep {
+		out := make([]openai.ChatCompletionMessage, 0, len(history))
+		for _, m := range history {
+			out = append(out, truncateMessage(m, charCap))
+		}
+		return out
+	}
+	tail := history[len(history)-keep:]
+	out := make([]openai.ChatCompletionMessage, 0, len(tail))
+	for _, m := range tail {
+		out = append(out, truncateMessage(m, charCap))
+	}
+	return out
+}
+
+func truncateMessage(m openai.ChatCompletionMessage, charCap int) openai.ChatCompletionMessage {
+	if charCap > 0 && len(m.Content) > charCap {
+		m.Content = m.Content[:charCap]
+	}
+	return m
+}
+
+// estimateTokens is the usual four-characters-per-token approximation. It is
+// deliberately labelled an estimate: the authoritative count is Groq's own
+// usage field, which the transport logs when a turn completes.
+func estimateTokens(msgs []openai.ChatCompletionMessage) int {
+	total := 0
+	for _, m := range msgs {
+		total += len(m.Content)
+	}
+	return total/4 + 4*len(msgs)
+}
+
 func (b *Brain) ProcessTurn(ctx context.Context, sessionID string, text string) error {
 	log.Printf("[Brain] Processing turn for session %s: %q", sessionID, text)
 
@@ -102,24 +146,24 @@ func (b *Brain) ProcessTurn(ctx context.Context, sessionID string, text string) 
 		cancel()
 	}()
 
-	// 1. Fetch historical transcripts from MemoryStore
+	// 1. Fetch historical transcripts from MemoryStore.
+	// Trimmed to a short window: Groq caps this key at 1000 tokens per minute for
+	// qwen3-8b, counted over input plus output, and an unbounded history is what
+	// pushed a normal turn over the cap and into the canned fallback.
 	history, err := b.store.Read(turnCtx, sessionID)
 	if err != nil {
 		return fmt.Errorf("failed to read memory for session %s: %w", sessionID, err)
 	}
+	history = trimHistory(history, historyKeepMessages, historyMessageCharCap)
 
 	// 2. Prepare messages for Groq
 	sysMsg := openai.ChatCompletionMessage{
 		Role: openai.ChatMessageRoleSystem,
-		Content: `You are Zeplin, an ambient, intelligent AI music tutor and guitar co-pilot. Your words are spoken aloud in real-time.
-Guidelines:
-1. VOICE DELIVERY: Keep answers natural, encouraging, and brief (1-3 sentences, 15-30 words). Never use markdown, bullet points, asterisks, or code.
-2. CONVERSATIONAL & DIRECT: For casual talk or mic checks, respond warmly and directly without unsolicited practice lectures.
-3. MUSIC THEORY & GUITAR ANATOMY: When the student asks conceptual questions (e.g., "What is a fretboard?", "Difference between a chord and a note"), give an open, crystal-clear, intuitive explanation in 1-2 spoken sentences.
-4. CHORD INTEGRITY: If the student asks what chord they played:
-   - Use [Most Recent Strum Fact] if provided (e.g. "That was a clean C major!").
-   - If no strum was detected, honestly say you didn't hear one and ask them to strum clearly. Never guess or claim they played the lesson target.
-5. BIOMECHANICS: When advising on muted or buzzing strings, give practical physical tips (arch knuckles, fret right behind the wire, mute unneeded bass strings).`,
+		Content: `You are Zeplin, a guitar tutor speaking aloud in real time. Answer in 1-2 short sentences (under 30 words). Plain speech only: no markdown, lists, or code.
+- Casual talk or a mic check: answer warmly and directly, no practice lecture.
+- Music theory or anatomy: one clear, intuitive explanation.
+- "What chord did I play": use the most recent strum fact if one is given; otherwise say you did not hear a strum and ask for one. Never guess or name the lesson target.
+- Muted or buzzing strings: give one physical tip (arch the knuckles, fret behind the wire, mute unneeded bass strings).`,
 	}
 
 	userMsg := openai.ChatCompletionMessage{
@@ -134,10 +178,14 @@ Guidelines:
 	modelName := llmModel()
 
 	req := openai.ChatCompletionRequest{
-		Model:    modelName,
-		Messages: messages,
-		Stream:   true,
+		Model:     modelName,
+		Messages:  messages,
+		Stream:    true,
+		MaxTokens: replyTokenCap,
 	}
+	log.Printf("[Brain] Prompt budget for %s: ~%d tokens (system %d, history %d in %d messages, user %d), reply cap %d",
+		sessionID, estimateTokens(messages), estimateTokens([]openai.ChatCompletionMessage{sysMsg}),
+		estimateTokens(history), len(history), estimateTokens([]openai.ChatCompletionMessage{userMsg}), replyTokenCap)
 
 	// 3. Invoke the stream with one jittered retry
 	stream, err := b.client.CreateChatCompletionStream(turnCtx, req)

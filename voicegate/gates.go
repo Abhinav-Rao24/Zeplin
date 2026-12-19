@@ -43,6 +43,14 @@ type Gates struct {
 	// SpeechHangoverMs keeps a speech segment open after the last voiced frame,
 	// so the gaps between words do not leak chord events from a talking voice.
 	SpeechHangoverMs int
+	// BargeInGraceMs is the window at the start of an agent utterance in which
+	// nothing may interrupt: the first syllables are exactly where speaker bleed
+	// and the echo tail are loudest, and cutting in there produced the loop where
+	// the agent interrupted itself.
+	BargeInGraceMs int
+	// BargeInMinWords is the number of recognised words a transcript needs before
+	// it may interrupt. One recognised word is not a deliberate interruption.
+	BargeInMinWords int
 	// BargeInMinSpeechMs is how long a new speech segment must last before it may
 	// cut the agent off.
 	BargeInMinSpeechMs int
@@ -62,7 +70,9 @@ func Default() Gates {
 		StabilityTimerMs:     900,
 		PushToTalkDefault:    true,
 		SpeechHangoverMs:     700,
-		BargeInMinSpeechMs:   250,
+		BargeInMinSpeechMs:   400,
+		BargeInGraceMs:       500,
+		BargeInMinWords:      2,
 		EchoSimilarityFloor:  0.6,
 	}
 }
@@ -218,6 +228,18 @@ type Transcript struct {
 	RecentSpeech []string
 }
 
+// wordCount counts recognised words, ignoring punctuation-only fragments.
+func wordCount(text string) int {
+	n := 0
+	for _, f := range strings.Fields(text) {
+		trimmed := strings.Trim(f, ".,!?;:\"'()[]")
+		if trimmed != "" {
+			n++
+		}
+	}
+	return n
+}
+
 // Accept reports whether a transcript becomes a conversational turn, and
 // whether it may interrupt the agent mid-answer.
 func (g Gates) Accept(t Transcript) (turn bool, bargeIn bool) {
@@ -232,7 +254,9 @@ func (g Gates) Accept(t Transcript) (turn bool, bargeIn bool) {
 	bargeAllowed := t.AgentBusy &&
 		!t.SpeechStartedAt.IsZero() && !t.AgentStartedSpeakingAt.IsZero() &&
 		t.SpeechStartedAt.After(t.AgentStartedSpeakingAt) &&
-		time.Since(t.SpeechStartedAt) >= time.Duration(g.BargeInMinSpeechMs)*time.Millisecond
+		time.Since(t.SpeechStartedAt) >= time.Duration(g.BargeInMinSpeechMs)*time.Millisecond &&
+		time.Since(t.AgentStartedSpeakingAt) >= time.Duration(g.BargeInGraceMs)*time.Millisecond &&
+		t.SustainedVoice && wordCount(t.Transcript) >= g.BargeInMinWords
 
 	echo := g.Echo(t.Transcript, t.RecentSpeech)
 	if echo.Drop {

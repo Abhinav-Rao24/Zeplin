@@ -91,13 +91,14 @@ type llmTask struct {
 // Fast path (chord evaluation, coaching lines, UI updates) and slow path (LLM)
 // run on separate goroutines, share no mutable state, and communicate only via channels.
 type Orchestrator struct {
-	brain        *brain.Brain
-	brainRunner  BrainRunner
-	tts          *tts.DeepgramStreamTTS
-	ttsRunner    TTSRunner
-	publisher    FeedbackPublisher
-	store        Store
-	stateChecker AgentStateChecker
+	brain           *brain.Brain
+	brainRunner     BrainRunner
+	tts             *tts.DeepgramStreamTTS
+	ttsRunner       TTSRunner
+	publisher       FeedbackPublisher
+	speechPublisher func(sessionID string, active bool)
+	store           Store
+	stateChecker    AgentStateChecker
 
 	mu       sync.Mutex
 	sessions map[string]*LessonSession // keyed by participant identity
@@ -671,8 +672,25 @@ func (o *Orchestrator) SinceChordOnset(sessionID string) time.Duration {
 func (o *Orchestrator) SetSpeechActive(sessionID string, active bool) {
 	sess := o.GetOrCreateSession(sessionID)
 	sess.mu.Lock()
+	changed := sess.SpeechActive != active
 	sess.SpeechActive = active
 	sess.mu.Unlock()
+	// The client's AudioWorklet suppresses chord events while this window is
+	// open, so a transition has to reach it. It travels on its own channel, not
+	// the state publisher: a speech window is not a lesson update, and sending
+	// one every time a player starts or stops talking would drown the state
+	// stream. Only transitions are sent.
+	if changed && o.speechPublisher != nil {
+		o.speechPublisher(sessionID, active)
+	}
+}
+
+// SetSpeechPublisher wires the speech-window channel. Transport supplies it:
+// LiveKit sends it as a datachannel event, local mode over SSE.
+func (o *Orchestrator) SetSpeechPublisher(pub func(sessionID string, active bool)) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.speechPublisher = pub
 }
 
 // Barge-in thresholds. A strum only interrupts Zeplin when it is both loud
@@ -1315,11 +1333,12 @@ func (o *Orchestrator) buildState(sess *LessonSession, evt dsp.ChordEvent, feedb
 	o.mu.Unlock()
 
 	update := dsp.UIStateUpdate{
-		Version:   dsp.ChordEventVersion,
-		EventID:   fmt.Sprintf("ui_%d", seq),
-		Event:     "lesson_state_update",
-		SessionID: sess.SessionID,
-		Mode:      mode,
+		Version:      dsp.ChordEventVersion,
+		EventID:      fmt.Sprintf("ui_%d", seq),
+		Event:        "lesson_state_update",
+		SessionID:    sess.SessionID,
+		Mode:         mode,
+		SpeechActive: sess.SpeechActive,
 		Step: &dsp.StepInfo{
 			ID:            step.ID,
 			Index:         idx,

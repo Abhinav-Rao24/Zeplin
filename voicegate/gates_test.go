@@ -87,10 +87,57 @@ func TestBargeInNeedsAFinalWithConfidence(t *testing.T) {
 	if !turn || barge {
 		t.Fatalf("low-confidence final: turn=%v barge=%v, want true/false", turn, barge)
 	}
-	// A confident final interrupts.
-	turn, barge = g.Accept(Transcript{IsFinal: true, Confidence: 0.92, DurationMs: 900, AgentBusy: true, SinceChordOnset: 5 * time.Second, SpeechStartedAt: newSpeech, AgentStartedSpeakingAt: agentStart})
+	// A confident final interrupts, but only with sustained speech behind it and
+	// more than one recognised word: one word is not a deliberate interruption.
+	turn, barge = g.Accept(Transcript{IsFinal: true, Confidence: 0.92, DurationMs: 900, AgentBusy: true, SinceChordOnset: 5 * time.Second, SpeechStartedAt: newSpeech, AgentStartedSpeakingAt: agentStart, Transcript: "hey hold on"})
+	if !turn || barge {
+		t.Fatalf("without sustained speech it is a turn but not an interruption: turn=%v barge=%v", turn, barge)
+	}
+	turn, barge = g.Accept(Transcript{IsFinal: true, Confidence: 0.92, DurationMs: 900, AgentBusy: true, SinceChordOnset: 5 * time.Second, SpeechStartedAt: newSpeech, AgentStartedSpeakingAt: agentStart, SustainedVoice: true, Transcript: "hey hold on"})
 	if !turn || !barge {
 		t.Fatalf("confident final: turn=%v barge=%v, want true/true", turn, barge)
+	}
+}
+
+// A single recognised word is never enough to interrupt: that is the rule that
+// stops the agent cutting itself off on its own echo.
+func TestBargeInNeedsMoreThanOneWord(t *testing.T) {
+	g := Default()
+	f := Transcript{
+		IsFinal: true, Confidence: 0.95, DurationMs: 900, AgentBusy: true,
+		SinceChordOnset:        5 * time.Second,
+		SpeechStartedAt:        time.Now().Add(-800 * time.Millisecond),
+		AgentStartedSpeakingAt: time.Now().Add(-3 * time.Second),
+		SustainedVoice:         true,
+		Transcript:             "no",
+	}
+	if _, barge := g.Accept(f); barge {
+		t.Fatal("a single word must not interrupt the agent")
+	}
+	f.Transcript = "no wait stop"
+	if _, barge := g.Accept(f); !barge {
+		t.Fatal("a real phrase over sustained speech must interrupt")
+	}
+}
+
+// Nothing may interrupt in the first moments of an utterance, where speaker
+// bleed and the echo tail are loudest.
+func TestBargeInBlockedDuringPlaybackGrace(t *testing.T) {
+	g := Default()
+	f := Transcript{
+		IsFinal: true, Confidence: 0.95, DurationMs: 900, AgentBusy: true,
+		SinceChordOnset:        5 * time.Second,
+		SpeechStartedAt:        time.Now().Add(-600 * time.Millisecond),
+		AgentStartedSpeakingAt: time.Now().Add(-100 * time.Millisecond),
+		SustainedVoice:         true,
+		Transcript:             "hold on a second",
+	}
+	if _, barge := g.Accept(f); barge {
+		t.Fatal("no interruption is allowed inside the playback grace window")
+	}
+	f.AgentStartedSpeakingAt = time.Now().Add(-2 * time.Second)
+	if _, barge := g.Accept(f); !barge {
+		t.Fatal("after the grace window the same speech may interrupt")
 	}
 }
 

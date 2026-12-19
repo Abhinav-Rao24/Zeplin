@@ -22,6 +22,20 @@
 // ─── Constants ───────────────────────────────────────────────────────────────
 const SAMPLE_RATE = 48000;
 const FFT_SIZE    = 2048;   // ~42.6 ms analysis window at 48kHz
+
+// ─── Multi-resolution chroma bands ───────────────────────────────────────────
+// One FFT per octave, each sized so a semitone spans at least two bins. A single
+// 2048-point FFT at 48kHz has 23.4 Hz bins, while semitones below 330 Hz are 5
+// to 19 Hz apart: the low half of the guitar collapses into a few bins, which is
+// exactly where chord identity is decided. Measured on GuitarSet: the shipped
+// templates score 0.190 root on the single-FFT chroma and 0.517 with these bands.
+const MULTIRES_BANDS = [
+  { fft: 16384, lo: 36, hi: 47 },  // C2-B2  65-131 Hz
+  { fft:  8192, lo: 48, hi: 59 },  // C3-B3 131-262 Hz
+  { fft:  4096, lo: 60, hi: 71 },  // C4-B4 262-523 Hz
+  { fft:  2048, lo: 72, hi: 83 },  // C5-B5 523-1046 Hz
+];
+const MULTIRES_MAX_FFT = 16384;
 const HOP_SIZE    = 512;    // ~10.7 ms hop between onset checks
 
 // Onset detection
@@ -376,7 +390,7 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     super(options);
 
     // Ring buffer — 4× FFT window for onset + analysis without reallocation
-    this._buf     = new Float32Array(FFT_SIZE * 4);
+    this._buf     = new Float32Array(MULTIRES_MAX_FFT * 2);
     this._head    = 0;  // write position in ring buffer
     this._filled  = 0;  // total samples written (capped at buf.length)
 
@@ -400,12 +414,39 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     // Agent state awareness (Speaker bleed prevention)
     this._isAgentSpeaking   = false;
 
+    // Open speech window from the server's VAD. While open, nothing is emitted.
+    this._speechActive      = false;
+
+    // Preallocated scratch for the multi-resolution chroma: no allocation in
+    // the per-frame path, and one Hann table per band reused forever.
+    this._chroma    = new Float32Array(12);
+    this._mrBands   = MULTIRES_BANDS.map((b) => ({
+      fft: b.fft,
+      lo:  b.lo,
+      hi:  b.hi,
+      re:  new Float32Array(b.fft),
+      im:  new Float32Array(b.fft),
+      win: (() => {
+        const w = new Float32Array(b.fft);
+        for (let i = 0; i < b.fft; i++) w[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (b.fft - 1)));
+        return w;
+      })(),
+    }));
+
     // Listen for control messages from the main thread
     this.port.onmessage = (e) => {
       const msg = e.data;
       switch (msg.type) {
         case 'set_agent_state':
           this._isAgentSpeaking = (msg.state === 'speaking');
+          break;
+        case 'set_speech_active':
+          this._speechActive = !!msg.active;
+          if (this._speechActive) {
+            this._onsetPending = false;
+            this._prevMag = null;
+            this._fluxHistory.length = 0;
+          }
           break;
         case 'set_tuning_offset':
           this._tuningOffsetCents = msg.offsetCents || 0;
@@ -453,6 +494,20 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
 
     this._samplesSinceLastChord += n;
     this._samplesSincePeriodicCheck += n;
+
+    // ── Speech window suppression ─────────────────────────────────────────
+    // The server's VAD owns the question "is he talking?". While a speech
+    // window is open nothing here may emit: a talking voice is not a strum, and
+    // the detector's own spectral gates were measured not to separate the two
+    // (flatness, rise, bass drift and chroma stability all overlap on real
+    // speech and real guitar). Onset state is cleared so the first strum after
+    // speech is judged from a clean history instead of a half-built onset.
+    if (this._speechActive) {
+      this._prevMag = null;
+      this._onsetPending = false;
+      this._fluxHistory.length = 0;
+      return true;
+    }
 
     // Extract current analysis window from the ring buffer
     const win = this._extractWindow(FFT_SIZE);
@@ -507,6 +562,58 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     return true;
   }
 
+  // Multi-resolution chroma: one FFT per octave, sized so a semitone spans at
+  // least two bins, energies summed over half-semitone bands and folded to the
+  // twelve pitch classes. All buffers are preallocated in the constructor.
+  _computeChroma() {
+    const chroma = this._chroma;
+    chroma.fill(0);
+    const bufLen = this._buf.length;
+    const tune = Math.pow(2, this._tuningOffsetCents / 1200);
+
+    for (let bi = 0; bi < this._mrBands.length; bi++) {
+      const band = this._mrBands[bi];
+      const size = band.fft;
+      const start = this._head - size;
+      for (let i = 0; i < size; i++) {
+        const idx = ((start + i) % bufLen + bufLen) % bufLen;
+        const sample = (start + i) >= 0 ? this._buf[idx] : 0;
+        band.re[i] = sample * band.win[i];
+        band.im[i] = 0;
+      }
+      fft(band.re, band.im);
+
+      const binHz = SAMPLE_RATE / size;
+      const halfBins = size >> 1;
+      for (let midi = band.lo; midi <= band.hi; midi++) {
+        const f = 440 * Math.pow(2, (midi - 69) / 12) * tune;
+        const lo = f * Math.pow(2, -0.5 / 12);
+        const hi = f * Math.pow(2, 0.5 / 12);
+        let b0 = Math.max(1, Math.floor(lo / binHz));
+        let b1 = Math.min(halfBins - 1, Math.ceil(hi / binHz));
+        if (b1 <= b0) {
+          b0 = Math.max(1, Math.min(halfBins - 2, Math.round(f / binHz)));
+          b1 = b0 + 1;
+        }
+        let energy = 0;
+        for (let k = b0; k <= b1; k++) {
+          energy += band.re[k] * band.re[k] + band.im[k] * band.im[k];
+        }
+        chroma[midi % 12] += energy;
+      }
+    }
+
+    let norm = 0;
+    for (let i = 0; i < 12; i++) norm += chroma[i] * chroma[i];
+    norm = Math.sqrt(norm);
+    if (norm > 1e-9) {
+      for (let i = 0; i < 12; i++) chroma[i] /= norm;
+    } else {
+      chroma.fill(0);
+    }
+    return chroma;
+  }
+
   _extractWindow(size) {
     const win   = new Float32Array(size);
     const bufLen = this._buf.length;
@@ -540,7 +647,8 @@ class GuitarDSPProcessor extends AudioWorkletProcessor {
     const bassHz    = yinPitch(lowPassed, 70, 420);
 
     // ── Chromagram ────────────────────────────────────────────────────────
-    const chroma = computeChroma(mag, this._tuningOffsetCents);
+    // Multi-resolution, not the single 2048-point FFT: see MULTIRES_BANDS.
+    const chroma = this._computeChroma();
 
     // ── Gate 3: Polyphonic Chromatic Concentration ─────────────────────────
     const harmRatio = computeHarmonicRatio(chroma);

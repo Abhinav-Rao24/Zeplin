@@ -169,6 +169,11 @@ export function usePractice(): PracticeHook {
     if (next.target_frets && worklet.current) {
       worklet.current.port.postMessage({ type: 'set_target_frets', frets: next.target_frets });
     }
+    // The server VAD owns "is he talking?". While its window is open the worklet
+    // emits nothing, because a talking voice is not a strum.
+    if (typeof next.speech_active === 'boolean' && worklet.current) {
+      worklet.current.port.postMessage({ type: 'set_speech_active', active: next.speech_active });
+    }
   }, [speak]);
 
   // ── Audio graph: mic -> worklet, and a silent sink so the graph runs ─────
@@ -233,6 +238,9 @@ export function usePractice(): PracticeHook {
         const data = JSON.parse(msg.data);
         if (data.event === 'state' && data.state) applyState(data.state);
         if (data.event === 'barge_in') shutUp();
+        if (data.event === 'speech_window' && worklet.current) {
+          worklet.current.port.postMessage({ type: 'set_speech_active', active: !!data.speech_active });
+        }
       } catch { /* ignore malformed frames */ }
     };
     es.onerror = () => { /* EventSource retries on its own */ };
@@ -307,6 +315,9 @@ export function usePractice(): PracticeHook {
       try {
         const msg = JSON.parse(new TextDecoder().decode(payload));
         if (msg.event === 'lesson_state_update') applyState(msg as LessonState);
+        if (msg.event === 'speech_window' && worklet.current) {
+          worklet.current.port.postMessage({ type: 'set_speech_active', active: !!msg.speech_active });
+        }
       } catch { /* ignore */ }
     });
 

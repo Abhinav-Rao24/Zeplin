@@ -58,6 +58,7 @@ export interface LessonState {
   event: string;
   session_id?: string;
   mode?: string;
+  speech_active?: boolean;
   target_chord: string;
   target_frets?: number[];
   current_streak: number;

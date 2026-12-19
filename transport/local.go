@@ -121,6 +121,16 @@ func NewLocalAPI(orch *lessons.Orchestrator, store *memory.SQLiteStore, features
 		orch.SetPublisher(func(update dsp.UIStateUpdate) {
 			hub.broadcastJSON(map[string]any{"event": "state", "state": update})
 		})
+		// Local mode has no server VAD, so this fires only when a speech window
+		// is opened or closed by the same orchestrator path the voice transport
+		// uses. The browser forwards it to the worklet unchanged.
+		orch.SetSpeechPublisher(func(sessionID string, active bool) {
+			hub.broadcastJSON(map[string]any{
+				"event":         "speech_window",
+				"session_id":    sessionID,
+				"speech_active": active,
+			})
+		})
 		orch.SetTTSRunnerIfUnset(&lineSink{hub: hub})
 		orch.SetMode("local")
 		// Local mode has no server-side audio to cut, but it does own the queue

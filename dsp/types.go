@@ -109,9 +109,13 @@ type AnchorFinger struct {
 
 // UIStateUpdate is sent Go→Browser via DataChannel to drive the fretboard UI.
 type UIStateUpdate struct {
-	Version       int    `json:"version"`
-	EventID       string `json:"event_id"`
-	Event         string `json:"event"` // "lesson_state_update"
+	Version int    `json:"version"`
+	EventID string `json:"event_id"`
+	Event   string `json:"event"` // "lesson_state_update"
+	// SpeechActive mirrors the server VAD's open speech window. The client
+	// forwards it to the AudioWorklet, which must not emit chord events while a
+	// person is talking: a voice is not a strum.
+	SpeechActive  bool   `json:"speech_active"`
 	TargetChord   string `json:"target_chord"`
 	TargetFrets   []int  `json:"target_frets,omitempty"`
 	CurrentStreak int    `json:"current_streak"`

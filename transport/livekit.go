@@ -109,6 +109,42 @@ func normalizeUtterance(s string) string {
 
 // isStaleOrPrefix determines whether an incoming STT transcript is identical to or an
 // incomplete prefix/substring of an already finalized turn utterance.
+// isRepeatUtterance reports whether two finals are the same question heard
+// twice. Deepgram re-finalises the tail of an utterance as the speaker keeps
+// talking, so the second final is often a suffix of the first rather than a
+// prefix: neither "does it prefix" nor exact equality catches that. Token-set
+// overlap does, in both directions.
+func isRepeatUtterance(candidate, previous string) bool {
+	cand := normalizeUtterance(candidate)
+	prev := normalizeUtterance(previous)
+	if cand == "" || prev == "" {
+		return false
+	}
+	if cand == prev || strings.Contains(prev, cand) || strings.Contains(cand, prev) {
+		return true
+	}
+	a := strings.Fields(cand)
+	b := strings.Fields(prev)
+	if len(a) < 2 || len(b) < 2 {
+		return false
+	}
+	seen := make(map[string]bool, len(a))
+	for _, w := range a {
+		seen[w] = true
+	}
+	shared := 0
+	for _, w := range b {
+		if seen[w] {
+			shared++
+		}
+	}
+	union := len(a) + len(b) - shared
+	if union == 0 {
+		return false
+	}
+	return float64(shared)/float64(union) >= 0.6
+}
+
 func isStaleOrPrefix(candidate, finalized string) bool {
 	cand := normalizeUtterance(candidate)
 	fin := normalizeUtterance(finalized)
@@ -197,6 +233,9 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 					var (
 						transcriptMu       sync.Mutex
 						lastVoiceAt        time.Time
+						lastFinalAt        time.Time
+						inFlightText       string
+						turnInFlight       bool
 						speechSegmentStart time.Time
 						sustainedVoiceMs   int
 						interimTimer       *time.Timer
@@ -231,6 +270,20 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							return
 						}
 
+						// 2b. One question is one turn. Deepgram keeps finalising the
+						// tail of the same utterance, and every final used to start its
+						// own brain turn: that is how one question produced three
+						// answers. A final that repeats the last dispatched question,
+						// or the one still being answered, is dropped.
+						if !lastFinalAt.IsZero() && time.Since(lastFinalAt) < 10*time.Second {
+							if isRepeatUtterance(text, lastFinalizedText) ||
+								(turnInFlight && isRepeatUtterance(text, inFlightText)) {
+								log.Printf("[STT Guard] Repeated final inside %s, not a new turn: %q (previous: %q)",
+									time.Since(lastFinalAt).Round(100*time.Millisecond), text, lastFinalizedText)
+								return
+							}
+						}
+
 						// 3. Acoustic Echo Guard: If the text is acoustic echo of what was recently spoken or being spoken, drop it!
 						var recentSpoken string
 						if ttsEngine != nil {
@@ -244,6 +297,9 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						activeTurnID++
 						thisTurnID := activeTurnID
 						lastFinalizedText = text
+						lastFinalAt = time.Now()
+						inFlightText = text
+						turnInFlight = true
 
 						if sm.Is(StateSpeaking) || sm.Is(StateThinking) {
 							localInterrupt()
@@ -273,7 +329,11 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							if sm.Is(StateThinking) {
 								sm.Set(StateListening)
 							}
-							// The turn is over: coaching may speak again.
+							// The turn is over: coaching may speak again, and a new
+							// final may open a new turn.
+							transcriptMu.Lock()
+							turnInFlight = false
+							transcriptMu.Unlock()
 							if orch != nil {
 								orch.SetVerifiedTurn(sessionID, false)
 							}
@@ -676,6 +736,17 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 	if orch != nil {
 		orch.SetPublisher(func(update dsp.UIStateUpdate) {
 			PublishDataChannelUpdate(room, update)
+		})
+		// Speech-window transitions ride their own event so the browser can
+		// suppress chord events while the player is talking. Only transitions
+		// are sent, never one per frame.
+		orch.SetSpeechPublisher(func(sessionID string, active bool) {
+			PublishDataChannelUpdate(room, dsp.UIStateUpdate{
+				Version:      dsp.ChordEventVersion,
+				Event:        "speech_window",
+				SessionID:    sessionID,
+				SpeechActive: active,
+			})
 		})
 	}
 

@@ -142,3 +142,36 @@ CQT baseline was not re-trained. And it does not say the model should ship: at
 0.417 root on jazz and pop standards, with an eight-chord teaching vocabulary,
 the practical question is whether a CQT front end gets the templates to the same
 place for no weights and no download. That comparison is next.
+
+## A chroma the browser can afford (Dec 19)
+
+The obvious fix is a constant-Q transform. The worklet cannot run librosa, so the
+question is what a real-time AudioWorklet can afford. Prototype:
+`tools/guitarset/multires_chroma.py`. One analysis per frame per octave, with the
+window length chosen so every semitone gets at least two FFT bins:
+
+| octave | range | FFT |
+| --- | --- | --- |
+| C2–B2 | 65–131 Hz | 16384 |
+| C3–B3 | 131–262 Hz | 8192 |
+| C4–B4 | 262–523 Hz | 4096 |
+| C5–B5 | 523–1046 Hz | 2048 |
+
+Semitone bands are half-tone wide, summed in energy, folded to twelve pitch
+classes, then the same templates and the same smoothing as every other row here.
+
+| front end | root | majmin |
+| --- | --- | --- |
+| worklet 2048-point FFT | 0.190 | 0.140 |
+| librosa CQT (reference) | 0.576 | 0.449 |
+| multi-resolution, browser-feasible | 0.517 | 0.456 |
+
+Two halves of the corpus behave very differently (0.602 root on the first 90
+excerpts, 0.431 on the second 90), which is why player-held-out folds and
+song-level intervals are the only honest way to report this.
+
+So the shipped matcher, with no model, no weights and no download, can reach the
+published range if the front end is fixed. That is the work to do next: port this
+prototype into the AudioWorklet, keep the event contract at v3, and prove with
+the existing Node harness that detection still fires on real guitar and that
+10 seconds of speech still produces zero events.

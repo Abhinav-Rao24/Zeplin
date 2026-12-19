@@ -276,6 +276,9 @@ export function usePractice(): PracticeHook {
     r.on(LiveKit.RoomEvent.Connected, async () => {
       setConnected(true);
       setPhase('listening');
+      // Chrome blocks autoplay until a user gesture; ask for playback permission
+      // now so the agent's first line is not silently dropped.
+      r.startAudio().catch((err) => console.warn('[LiveKit] startAudio deferred until a gesture:', err));
       if (track.current) await r.localParticipant.publishTrack(track.current, { name: 'student-audio' });
       r.localParticipant.publishData(
         new TextEncoder().encode(JSON.stringify({ event: 'student_connected', chord: 'E_Minor' })),
@@ -284,10 +287,20 @@ export function usePractice(): PracticeHook {
     });
     r.on(LiveKit.RoomEvent.TrackSubscribed, (t: LiveKit.RemoteTrack) => {
       if (t.kind === LiveKit.Track.Kind.Audio) {
-        const el = t.attach();
+        const el = t.attach() as HTMLAudioElement;
         el.autoplay = true;
+        el.muted = false;
+        el.volume = 1.0;
+        el.dataset.zeplinAudio = 'true';
         document.body.appendChild(el);
+        el.play().catch((err) => {
+          console.warn('[LiveKit] play() blocked, retrying startAudio:', err);
+          r.startAudio().catch(() => {});
+        });
       }
+    });
+    r.on(LiveKit.RoomEvent.TrackUnsubscribed, (t: LiveKit.RemoteTrack) => {
+      if (t.kind === LiveKit.Track.Kind.Audio) t.detach().forEach((el) => el.remove());
     });
     r.on(LiveKit.RoomEvent.Disconnected, () => { setConnected(false); setPhase('idle'); });
     r.on(LiveKit.RoomEvent.DataReceived, (payload: Uint8Array) => {
@@ -423,6 +436,9 @@ export function usePractice(): PracticeHook {
     track.current = null;
     room.current?.disconnect();
     room.current = null;
+    if (typeof document !== 'undefined') {
+      document.querySelectorAll('audio[data-zeplin-audio="true"]').forEach((el) => el.remove());
+    }
     stream.current?.getTracks().forEach((t) => t.stop());
     stream.current = null;
     worklet.current?.port.close();

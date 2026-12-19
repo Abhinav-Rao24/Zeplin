@@ -339,6 +339,9 @@ def main():
     ap.add_argument("--seeds", type=int, default=1,
                     help="independent initialisations per fold (training variance)")
     ap.add_argument("--models", choices=["both", "baseline", "model"], default="both")
+    ap.add_argument("--epochs", type=int, default=12,
+                    help="SGD passes over the training frames")
+    ap.add_argument("--lr", type=float, default=0.35)
     args = ap.parse_args()
 
     min_dur_frames = int(round((args.min_dur_ms / 1000.0) / FRAME_DT)) if args.min_dur_ms else 0
@@ -369,7 +372,7 @@ def main():
 
     results = defaultdict(lambda: defaultdict(list))
     per_file = defaultdict(lambda: defaultdict(list))
-    seed_spread = defaultdict(list)
+    seed_spread = defaultdict(lambda: defaultdict(list))
     confusion = np.zeros((len(NAMES), len(NAMES)), dtype=np.int64)
 
     for held_out in players:
@@ -382,7 +385,7 @@ def main():
             Xtr = np.concatenate([context_features(d["feat"]["chroma"])[:: args.train_stride] for d in train])
             ytr = np.concatenate([np.array([NAME_TO_IDX[v] for v in d["ref"]])[:: args.train_stride] for d in train])
             for seed in range(args.seeds):
-                W, b = train_softmax(Xtr, ytr, len(NAMES), seed=seed)
+                W, b = train_softmax(Xtr, ytr, len(NAMES), epochs=args.epochs, lr=args.lr, seed=seed)
                 trained.append((W, b))
         for d in test:
             ref = list(d["ref"])
@@ -397,7 +400,7 @@ def main():
                     scored = [evaluate_file(ref, list(e)) for e in per_seed]
                     for k in scored[0]:
                         vals = [float(s[k]) for s in scored]
-                        seed_spread[k].append(float(np.std(vals)))
+                        seed_spread["model"][k].append(float(np.std(vals)))
                 for e in per_seed[1:]:
                     for k, v in evaluate_file(ref, list(e)).items():
                         results["model"][k].append(float(v))
@@ -422,8 +425,8 @@ def main():
             entry = {"mean": float(np.mean(v)), "median": float(np.median(v)),
                      "ci95": [lo, hi], "n": len(v), "n_files": n_files,
                      "seeds": args.seeds}
-            if seed_spread[k]:
-                entry["seed_std"] = float(np.mean(seed_spread[k]))
+            if seed_spread[name][k]:
+                entry["seed_std"] = float(np.mean(seed_spread[name][k]))
             summary[name][k] = entry
     out = {"files": len(data), "players": players, "summary": summary,
            "smooth_frames": args.smooth, "min_dur_ms": args.min_dur_ms,

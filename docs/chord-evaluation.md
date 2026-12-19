@@ -118,3 +118,27 @@ offline with this harness before it goes in the worklet.
 Also landed: `evaluate.py` now reports song-level bootstrap 95% CIs and, with
 `--seeds`, the spread across independent initialisations, so the next
 model-vs-baseline comparison is reported with uncertainty rather than a bare mean.
+
+## Converged run, with uncertainty (Dec 19)
+
+Same protocol, every choice fixed inside the training folds, 40 SGD passes over
+every second frame, two independent initialisations per fold, span smoothing
+(15-frame majority vote, 300 ms minimum duration) applied identically to both
+systems. 180 comping excerpts, held out by player, song-level bootstrap.
+
+| system | root (mean, 95% CI) | majmin (mean, 95% CI) | median root |
+| --- | --- | --- | --- |
+| template matcher | 0.190 (0.161–0.224) | 0.140 (0.116–0.168) | 0.126 |
+| trained classifier | 0.417 (0.381–0.454) | 0.351 (0.316–0.387) | 0.430 |
+
+Delta: root +0.227, majmin +0.211. The intervals do not overlap, so the model
+beats the templates on this front end. Seed-to-seed spread is 0.010 root and
+0.009 majmin, well inside the bootstrap interval: the remaining uncertainty is
+which songs are hard, not where training landed.
+
+Two things this does not say. It does not say the model is better than a CQT
+template matcher, because the model was trained on the worklet chroma and the
+CQT baseline was not re-trained. And it does not say the model should ship: at
+0.417 root on jazz and pop standards, with an eight-chord teaching vocabulary,
+the practical question is whether a CQT front end gets the templates to the same
+place for no weights and no download. That comparison is next.

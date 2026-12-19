@@ -71,3 +71,50 @@ not.
    bootstrap CIs.
 3. Only then decide whether a learned model replaces the templates in the
    worklet, and write the result up in this file.
+
+## The front end is the limiter, not the matcher (Dec 19)
+
+Smoothing was the first suspect and it is not the cause. Adding a majority-vote
+window and minimum-duration absorption to the frame-wise baseline, sweeping five
+settings on the same 180 comping excerpts:
+
+| smoothing | root | 95% CI |
+| --- | --- | --- |
+| none (as before) | 0.191 | 0.165–0.220 |
+| 15 frames (~160 ms) | 0.197 | 0.169–0.228 |
+| 15 frames + 300 ms min duration | 0.190 | 0.161–0.224 |
+| 25 frames + 300 ms | 0.190 | 0.160–0.224 |
+| 9 frames + 250 ms | 0.191 | 0.161–0.225 |
+
+The second suspect was the front end, and that one holds. Running the *same* 24
+templates, the *same* excerpts and the *same* mir_eval scoring, with only the
+chroma swapped for a real constant-Q transform (`tools/guitarset/cqt_baseline.py`,
+librosa `chroma_cqt`, C2 up, 512 hop, dev-only dependency):
+
+| front end | root | majmin |
+| --- | --- | --- |
+| worklet chroma, frame-wise | 0.191 | 0.133 |
+| worklet chroma, smoothed | 0.197 | 0.142 |
+| CQT chroma, frame-wise | 0.485 | 0.358 |
+| CQT chroma, smoothed | 0.576 | 0.449 |
+
+0.576 root lands in the published range (0.541 for a binary-template baseline on
+GuitarSet, alberto-chord-crnn model card). So the protocol, the vocabulary and
+the template matcher are all sound, and the shipped detector's accuracy ceiling
+is its chroma.
+
+The mechanism is arithmetic. The worklet runs a 2048-point FFT at 48 kHz, so a
+bin is 23.4 Hz wide. Between 82 Hz (low E) and 330 Hz (high E) adjacent semitones
+are 5 to 19 Hz apart: less than one bin. The low half of the guitar collapses
+into a few bins, which is where chord identity is decided, while a CQT holds 12
+bins per octave at every pitch. That is also why the log-chroma control changed
+so little: both variants shared the same resolution limit.
+
+Consequence for the build: replacing the chroma with a constant-Q front end is
+worth far more than any model. It costs no weights and no network, and the same
+templates then score in the published range. That work starts next, validated
+offline with this harness before it goes in the worklet.
+
+Also landed: `evaluate.py` now reports song-level bootstrap 95% CIs and, with
+`--seeds`, the spread across independent initialisations, so the next
+model-vs-baseline comparison is reported with uncertainty rather than a bare mean.

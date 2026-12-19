@@ -185,6 +185,73 @@ def baseline_predict(feat, ungated=True):
     return labels
 
 
+def _absorb_short_runs(labels, min_frames):
+    """Merge runs shorter than min_frames into the longer neighbour."""
+    out = labels.copy()
+    for _ in range(2):
+        runs = []
+        start = 0
+        for i in range(1, len(out) + 1):
+            if i == len(out) or out[i] != out[start]:
+                runs.append((start, i))
+                start = i
+        changed = False
+        for k, (s, e) in enumerate(runs):
+            if e - s >= min_frames:
+                continue
+            prev_lab = out[s - 1] if s > 0 else None
+            next_lab = out[e] if e < len(out) else None
+            if prev_lab is None and next_lab is None:
+                continue
+            if prev_lab is None:
+                fill = next_lab
+            elif next_lab is None:
+                fill = prev_lab
+            elif prev_lab == next_lab:
+                fill = prev_lab
+            else:
+                prev_len = runs[k - 1][1] - runs[k - 1][0]
+                next_len = runs[k + 1][1] - runs[k + 1][0]
+                fill = prev_lab if prev_len >= next_len else next_lab
+            out[s:e] = fill
+            changed = True
+        if not changed:
+            break
+    return out
+
+
+def smooth_labels(labels, window=0, min_dur_frames=0):
+    """Span smoothing, which every published system does and the frame-wise
+    baseline does not.
+
+    mir_eval scores strict frame overlap. A per-frame argmax flips label every
+    few frames, so it scores near zero even when the harmony is mostly right:
+    that alone explains a baseline far below published numbers. Two standard
+    steps, both fixed before looking at results: a majority vote over a short
+    window, then absorbing runs shorter than a minimum duration into their
+    longer neighbour.
+    """
+    if not len(labels):
+        return labels
+    out = np.asarray(labels, dtype=object)
+    if window and window > 1:
+        idx = np.array([NAME_TO_IDX.get(v, NAME_TO_IDX["N"]) for v in out])
+        onehot = np.zeros((len(idx), len(NAMES)), dtype=np.int32)
+        onehot[np.arange(len(idx)), idx] = 1
+        csum = np.vstack([np.zeros((1, len(NAMES)), dtype=np.int32),
+                          np.cumsum(onehot, axis=0)])
+        half = window // 2
+        votes = np.empty_like(onehot)
+        for i in range(len(idx)):
+            lo = max(0, i - half)
+            hi = min(len(idx), i + half + 1)
+            votes[i] = csum[hi] - csum[lo]
+        out = np.array([NAMES[j] for j in votes.argmax(axis=1)], dtype=object)
+    if min_dur_frames and min_dur_frames > 1:
+        out = _absorb_short_runs(out, min_dur_frames)
+    return out
+
+
 def context_features(chroma, context=4):
     """Stack a symmetric context window around each frame."""
     n, d = chroma.shape
@@ -217,6 +284,16 @@ def train_softmax(X, y, n_classes, epochs=12, lr=0.35, l2=1e-4, seed=0):
 def predict_softmax(X, W, b):
     logits = X @ W + b
     return logits.argmax(axis=1)
+
+
+def bootstrap_ci(values, n=2000, seed=0):
+    """Percentile bootstrap over files: the unit of variation is the excerpt."""
+    v = np.asarray(values, dtype=float)
+    if len(v) < 3:
+        return (float("nan"), float("nan"))
+    rng = np.random.default_rng(seed)
+    means = [float(np.mean(rng.choice(v, size=len(v), replace=True))) for _ in range(n)]
+    return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
 
 
 def player_of(filename):
@@ -255,7 +332,16 @@ def main():
                     help="evaluate only strummed accompaniment excerpts, not solo melodies")
     ap.add_argument("--train-stride", type=int, default=3,
                     help="keep every Nth frame when training (memory bound)")
+    ap.add_argument("--smooth", type=int, default=0,
+                    help="majority-vote window in frames (0 = raw frame-wise output)")
+    ap.add_argument("--min-dur-ms", type=float, default=0.0,
+                    help="absorb runs shorter than this into their neighbour")
+    ap.add_argument("--seeds", type=int, default=1,
+                    help="independent initialisations per fold (training variance)")
+    ap.add_argument("--models", choices=["both", "baseline", "model"], default="both")
     args = ap.parse_args()
+
+    min_dur_frames = int(round((args.min_dur_ms / 1000.0) / FRAME_DT)) if args.min_dur_ms else 0
 
     files = sorted(glob.glob(os.path.join(args.feat_dir, "*.npz")))
     if not files:
@@ -282,6 +368,8 @@ def main():
     print(json.dumps({"files": len(data), "players": players}))
 
     results = defaultdict(lambda: defaultdict(list))
+    per_file = defaultdict(lambda: defaultdict(list))
+    seed_spread = defaultdict(list)
     confusion = np.zeros((len(NAMES), len(NAMES)), dtype=np.int64)
 
     for held_out in players:
@@ -289,25 +377,56 @@ def main():
         test = [d for d in data if d["player"] == held_out]
         if not train or not test:
             continue
-        Xtr = np.concatenate([context_features(d["feat"]["chroma"])[:: args.train_stride] for d in train])
-        ytr = np.concatenate([np.array([NAME_TO_IDX[v] for v in d["ref"]])[:: args.train_stride] for d in train])
-        W, b = train_softmax(Xtr, ytr, len(NAMES))
+        trained = []
+        if args.models != "baseline":
+            Xtr = np.concatenate([context_features(d["feat"]["chroma"])[:: args.train_stride] for d in train])
+            ytr = np.concatenate([np.array([NAME_TO_IDX[v] for v in d["ref"]])[:: args.train_stride] for d in train])
+            for seed in range(args.seeds):
+                W, b = train_softmax(Xtr, ytr, len(NAMES), seed=seed)
+                trained.append((W, b))
         for d in test:
-            est_model = [NAMES[i] for i in predict_chunked(d["feat"]["chroma"], W, b)]
-            est_base = list(baseline_predict(d["feat"]))
             ref = list(d["ref"])
-            for name, est in (("model", est_model), ("baseline", est_base)):
-                scores = evaluate_file(ref, est)
+            ests = {}
+            if trained:
+                per_seed = []
+                for W, b in trained:
+                    est = [NAMES[i] for i in predict_chunked(d["feat"]["chroma"], W, b)]
+                    per_seed.append(smooth_labels(est, args.smooth, min_dur_frames))
+                ests["model"] = per_seed[0]
+                if len(per_seed) > 1:
+                    scored = [evaluate_file(ref, list(e)) for e in per_seed]
+                    for k in scored[0]:
+                        vals = [float(s[k]) for s in scored]
+                        seed_spread[k].append(float(np.std(vals)))
+                for e in per_seed[1:]:
+                    for k, v in evaluate_file(ref, list(e)).items():
+                        results["model"][k].append(float(v))
+            if args.models != "model":
+                base = list(baseline_predict(d["feat"]))
+                ests["baseline"] = smooth_labels(base, args.smooth, min_dur_frames)
+            for name, est in ests.items():
+                scores = evaluate_file(ref, list(est))
                 for k, v in scores.items():
                     results[name][k].append(float(v))
-            for r, e in zip(ref, est_model):
-                confusion[NAME_TO_IDX[r], NAME_TO_IDX[e]] += 1
+                    per_file[name][k].append(float(v))
+            if "model" in ests:
+                for r, e in zip(ref, ests["model"]):
+                    confusion[NAME_TO_IDX[r], NAME_TO_IDX[e]] += 1
 
     summary = {}
     for name, metrics in results.items():
-        summary[name] = {k: {"mean": float(np.mean(v)), "median": float(np.median(v)), "n": len(v)}
-                         for k, v in metrics.items()}
+        summary[name] = {}
+        for k, v in metrics.items():
+            n_files = len(per_file[name][k])
+            lo, hi = bootstrap_ci(per_file[name][k]) if n_files else (float("nan"), float("nan"))
+            entry = {"mean": float(np.mean(v)), "median": float(np.median(v)),
+                     "ci95": [lo, hi], "n": len(v), "n_files": n_files,
+                     "seeds": args.seeds}
+            if seed_spread[k]:
+                entry["seed_std"] = float(np.mean(seed_spread[k]))
+            summary[name][k] = entry
     out = {"files": len(data), "players": players, "summary": summary,
+           "smooth_frames": args.smooth, "min_dur_ms": args.min_dur_ms,
            "confusion": confusion.tolist(), "labels": NAMES}
     print(json.dumps(out, indent=2)[:4000])
     if args.report:

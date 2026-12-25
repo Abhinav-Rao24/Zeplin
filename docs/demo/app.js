@@ -162,9 +162,18 @@ function makeNoiseBuffer(seconds) {
   return buffer;
 }
 
+// One playback at a time. Two overlapping runs used to clear each other's event
+// capture, which read as "0 windows" when a button was clicked twice.
+let runLock = Promise.resolve();
+
+function playThrough(buffer, options = {}) {
+  runLock = runLock.then(() => playOnce(buffer, options), () => playOnce(buffer, options));
+  return runLock;
+}
+
 // Plays a buffer into the worklet, optionally through a model of a phone speaker
 // into a laptop microphone: band-limited, attenuated, with room noise.
-async function playThrough(buffer, { speakerSim = false } = {}) {
+async function playOnce(buffer, { speakerSim = false } = {}) {
   await ensureGraph();
   const ctx = state.ctx;
   const src = ctx.createBufferSource();
@@ -193,10 +202,11 @@ async function playThrough(buffer, { speakerSim = false } = {}) {
   noise.start();
 
   const captured = [];
+  const previousCapture = state.capturing;
   state.capturing = captured;
   src.start();
   await new Promise((r) => setTimeout(r, buffer.duration * 1000 + 400));
-  state.capturing = null;
+  state.capturing = previousCapture;
   try { noise.stop(); } catch (e) { /* already stopped */ }
   src.disconnect();
   return captured;

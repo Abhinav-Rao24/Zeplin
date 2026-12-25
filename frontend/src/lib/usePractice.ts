@@ -197,9 +197,15 @@ export function usePractice(): PracticeHook {
     if (withMic) {
       const mic = await navigator.mediaDevices.getUserMedia({
         audio: {
+          // All three off. Echo cancellation and noise suppression treat a
+          // strummed chord as noise and strip it; automatic gain control pumps
+          // the level during a chord's decay, which moves the absolute RMS gate
+          // under the detector's feet. Measured on a speaker-played recording,
+          // these are the difference between a signal the detector can read and
+          // one it cannot (see docs/demo).
           echoCancellation: false,
           noiseSuppression: false,
-          autoGainControl: true,
+          autoGainControl: false,
           sampleRate: 48000,
         },
       });

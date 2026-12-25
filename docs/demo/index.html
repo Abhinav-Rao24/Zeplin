@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Zeplin chord detector: live demo</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+         background: #0d0f12; color: #e8eaed; }
+  main { max-width: 720px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p.lede { color: #9aa0a6; margin: 0 0 24px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+  button { font: inherit; padding: 10px 16px; border-radius: 8px; border: 1px solid #2b3038;
+           background: #171a1f; color: #e8eaed; cursor: pointer; }
+  button:hover { background: #1e222a; }
+  button.primary { background: #2d6cdf; border-color: #2d6cdf; color: #fff; }
+  button.primary:hover { background: #3b78e7; }
+  button[aria-pressed="true"] { background: #b3261e; border-color: #b3261e; color: #fff; }
+  .card { border: 1px solid #23272e; border-radius: 12px; padding: 20px; margin: 20px 0;
+          background: #12151a; }
+  .chord { font-size: 44px; font-weight: 600; letter-spacing: 0.5px; min-height: 56px; }
+  .meta { color: #9aa0a6; font-size: 14px; }
+  .chroma { display: grid; grid-template-columns: repeat(12, 1fr); gap: 4px; margin-top: 16px; }
+  .chroma div { background: #1b2027; border-radius: 4px; height: 96px; position: relative; }
+  .chroma div span { position: absolute; bottom: 0; left: 0; right: 0; background: #2d6cdf;
+                     border-radius: 4px; height: 0; transition: height 80ms linear; }
+  .chroma small { display: block; text-align: center; color: #6b7280; font-size: 11px; margin-top: 4px; }
+  .log { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+         color: #9aa0a6; max-height: 160px; overflow: auto; border-top: 1px solid #23272e;
+         padding-top: 12px; margin-top: 12px; }
+  .note { color: #9aa0a6; font-size: 14px; border-left: 3px solid #2b3038; padding-left: 12px; }
+  code { background: #171a1f; padding: 2px 6px; border-radius: 4px; font-size: 13px; }
+  a { color: #7aa7f0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Zeplin chord detector</h1>
+  <p class="lede">The real detector from the repo, running in this page. Microphone audio goes straight
+  into the same AudioWorklet the app uses: no server, no API key, nothing leaves your browser.</p>
+
+  <div class="row">
+    <button id="mic" class="primary">Start microphone</button>
+    <button id="file">Play a WAV file</button>
+    <button id="speech" aria-pressed="false">Simulate speech window</button>
+    <input id="wav" type="file" accept="audio/*" hidden />
+  </div>
+
+  <div class="card">
+    <div class="chord" id="chord">&mdash;</div>
+    <div class="meta" id="meta">Idle</div>
+    <div class="chroma" id="chroma"></div>
+    <div class="log" id="log"></div>
+  </div>
+
+  <p class="note">The speech-window button sends the same message the server sends while its voice
+  activity detector hears speech, which is what stops a talking voice from being scored as a strum.
+  Hold it on and talk: no chord events appear. Turn it off and strum.</p>
+
+  <p class="note">What is not here: the coaching brain, the spoken replies, and the lesson flow. Those
+  need the Go server and an LLM key, so they are not part of this page. The detector, the gates and the
+  worklet are the shipped code. Source: <a href="https://github.com/Abhinav-Rao24/Zeplin">Abhinav-Rao24/Zeplin</a>.</p>
+</main>
+<script src="./app.js"></script>
+</body>
+</html>

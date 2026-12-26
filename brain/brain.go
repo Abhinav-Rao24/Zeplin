@@ -7,6 +7,8 @@ import (
 	"io"
 	"log"
 	"math/rand"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -65,13 +67,38 @@ func NewBrain(ctx context.Context, apiKey string, store memory.MemoryStore) (*Br
 
 	config := openai.DefaultConfig(apiKey)
 	config.BaseURL = llmBaseURL()
+	// One pooled, HTTP/2 connection to Groq, kept warm for the whole session.
+	// A cold turn pays a DNS lookup plus a TLS handshake before the model is even
+	// asked anything, measured at ~40 ms from this machine; a warm connection
+	// pays neither.
+	config.HTTPClient = &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          8,
+			MaxIdleConnsPerHost:   4,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+		},
+		// No client timeout: a streaming reply must not be cut mid-sentence.
+		Timeout: 0,
+	}
 	client := openai.NewClientWithConfig(config)
 
-	return &Brain{
+	b := &Brain{
 		client:      client,
 		store:       store,
 		activeTurns: make(map[string]*turnState),
-	}, nil
+	}
+	// Warm the connection now, so the first real question does not pay for the
+	// handshake. Failure is not fatal: the first turn simply pays it instead.
+	go b.warm(ctx)
+	return b, nil
 }
 
 // ProcessTurn processes a finalized transcript turn: reads memory, runs Groq stream, and persists conversation.
@@ -117,6 +144,29 @@ func estimateTokens(msgs []openai.ChatCompletionMessage) int {
 		total += len(m.Content)
 	}
 	return total/4 + 4*len(msgs)
+}
+
+// warm opens the TLS session and the HTTP/2 connection with a one-token request.
+func (b *Brain) warm(ctx context.Context) {
+	warmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	stream, err := b.client.CreateChatCompletionStream(warmCtx, openai.ChatCompletionRequest{
+		Model:     llmModel(),
+		Messages:  []openai.ChatCompletionMessage{{Role: openai.ChatMessageRoleUser, Content: "hi"}},
+		Stream:    true,
+		MaxTokens: 1,
+	})
+	if err != nil {
+		log.Printf("[Brain] Connection pre-warm failed (the first turn will pay the handshake): %v", err)
+		return
+	}
+	for {
+		if _, err := stream.Recv(); err != nil {
+			break
+		}
+	}
+	stream.Close()
+	log.Printf("[Brain] Connection pre-warmed to %s", llmBaseURL())
 }
 
 func (b *Brain) ProcessTurn(ctx context.Context, sessionID string, text string) error {

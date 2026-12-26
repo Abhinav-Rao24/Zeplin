@@ -109,6 +109,16 @@ func normalizeUtterance(s string) string {
 
 // isStaleOrPrefix determines whether an incoming STT transcript is identical to or an
 // incomplete prefix/substring of an already finalized turn utterance.
+// turnTiming records the three instants that make up a spoken turn, so the
+// latency claim can be checked against a real run instead of an estimate.
+type turnTiming struct {
+	dispatchedAt time.Time
+	firstTokenAt time.Time
+	firstAudioAt time.Time
+}
+
+var turnTimings sync.Map // sessionID -> *turnTiming
+
 // isRepeatUtterance reports whether two finals are the same question heard
 // twice. Deepgram re-finalises the tail of an utterance as the speaker keeps
 // talking, so the second final is often a suffix of the first rather than a
@@ -304,17 +314,22 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						if sm.Is(StateSpeaking) || sm.Is(StateThinking) {
 							localInterrupt()
 						}
+						timing := &turnTiming{dispatchedAt: time.Now()}
+						turnTimings.Store(sessionID, timing)
 						go func(t string, tID uint64) {
 							telemetryRegistry.SetActiveSession(sessionID)
 							telemetryRegistry.Get(sessionID).StartThinking()
 							sm.Set(StateThinking)
 							log.Printf("[Brain] Turn started (TurnID=%d) for session %s: %q", tID, sessionID, t)
 
-							// Allow 60 ms for stray buffered Groq HTTP tokens to hit the
-							// clearing gate in Speak() and be silently dropped before we
-							// call StartNewTurn() to re-open the gate for the new response.
-							time.Sleep(60 * time.Millisecond)
+							// The 60 ms gate exists so stray tokens from an interrupted
+							// answer hit the clearing gate before the new turn opens the
+							// queue again. It is dead time when nothing was interrupted,
+							// which is the common case, so it is paid only then.
 							if ttsEngine != nil {
+								if ttsEngine.QueueLen() > 0 || !ttsEngine.IsFlushed() {
+									time.Sleep(60 * time.Millisecond)
+								}
 								ttsEngine.StartNewTurn()
 							}
 
@@ -439,8 +454,12 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						// own: barge-in is decided by the gates above, which require
 						// push-to-talk or a confident final.
 
-						// 4. Decoupled 750ms Text Stability Timer:
+						// 4. Decoupled 250ms Text Stability Timer:
 						// Tracks transcript text ONLY. If words have not changed from pendingText, let the timer keep ticking down.
+						// 250 ms, not 750: this is the speculative start. Waiting for a
+						// final costs the whole endpointing window on top of the model's
+						// own latency; starting on a partial that has stopped changing
+						// begins the reply while he is still finishing the sentence.
 						if transcript == pendingText && interimTimer != nil {
 							return
 						}
@@ -449,8 +468,7 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 						if interimTimer != nil {
 							interimTimer.Stop()
 						}
-						// 750ms stability timer: if words do not change for 750ms, trigger response immediately!
-						interimTimer = time.AfterFunc(750*time.Millisecond, func() {
+						interimTimer = time.AfterFunc(250*time.Millisecond, func() {
 							transcriptMu.Lock()
 							textToFire := pendingText
 							pendingText = ""
@@ -461,8 +479,21 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 							}
 							transcriptMu.Unlock()
 
-							if textToFire != "" && !isStaleOrPrefix(textToFire, lastFinalizedText) {
-								log.Printf("[STT Stability Timer] Finalizing text after 750ms stability: %q", textToFire)
+							// A partial may only open a turn when it clears the same
+							// gates a final would: a strum must not become a question,
+							// and echo of the agent's own voice must not either.
+							speculativeOK := true
+							if orch != nil {
+								sinceChord := orch.SinceChordOnset(sessionID)
+								if sinceChord >= 0 && sinceChord < time.Duration(gates.ChordOnsetSuppressMs)*time.Millisecond {
+									speculativeOK = false
+								}
+							}
+							if ttsEngine != nil && isAcousticEcho(textToFire, ttsEngine.RecentSpokenText()) {
+								speculativeOK = false
+							}
+							if textToFire != "" && speculativeOK && !isStaleOrPrefix(textToFire, lastFinalizedText) {
+								log.Printf("[STT Stability Timer] Starting turn on a partial after 250ms stability: %q", textToFire)
 								finalizeAndDispatchTurn(textToFire)
 							}
 						})
@@ -777,6 +808,13 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 	if brainInstance != nil {
 		brainInstance.OnToken = func(ctx context.Context, sessionID string, token string) {
 			telemetryRegistry.Get(sessionID).RecordFirstToken()
+			if v, ok := turnTimings.Load(sessionID); ok {
+				if timing, ok := v.(*turnTiming); ok && timing.firstTokenAt.IsZero() {
+					timing.firstTokenAt = time.Now()
+					log.Printf("[Latency] turn_start->first_token %dms (session %s)",
+						timing.firstTokenAt.Sub(timing.dispatchedAt).Milliseconds(), sessionID)
+				}
+			}
 			if ttsEngine != nil {
 				if err := ttsEngine.Speak(token); err != nil {
 					log.Printf("Error sending text token to TTS: %v", err)
@@ -865,6 +903,21 @@ func ConnectLiveKit(url, apiKey, apiSecret, deepgramAPIKey string, brainInstance
 					// First frame of a turn transitions the agent to StateSpeaking.
 					if !sm.Is(StateSpeaking) {
 						sm.Set(StateSpeaking)
+						// The instant that matters for "time to a spoken reply": the
+						// first audio frame of this turn leaving for the browser.
+						activeSession := telemetryRegistry.GetActiveSession()
+						if v, ok := turnTimings.Load(activeSession); ok {
+							if timing, ok := v.(*turnTiming); ok && timing.firstAudioAt.IsZero() {
+								timing.firstAudioAt = time.Now()
+								total := timing.firstAudioAt.Sub(timing.dispatchedAt).Milliseconds()
+								firstToken := int64(-1)
+								if !timing.firstTokenAt.IsZero() {
+									firstToken = timing.firstTokenAt.Sub(timing.dispatchedAt).Milliseconds()
+								}
+								log.Printf("[Latency] turn_start->first_audio %dms (first_token %dms, synthesis %dms) session %s",
+									total, firstToken, total-firstToken, activeSession)
+							}
+						}
 					}
 					sm.RecordSpokeNow()
 

@@ -75,8 +75,13 @@ func NewDeepgramStreamSTT(apiKey string, onTranscript func(transcript string, is
 		Encoding:       "linear16",
 		SampleRate:     16000,
 		Channels:       1,
-		Endpointing:    "500",
-		VadEvents:      true,
+		// 150 ms, not 500. Endpointing is dead time on every turn: the reply cannot
+		// start until Deepgram decides the utterance ended, and 500 ms of that was
+		// most of the gap between his question and Zeplin answering. Short
+		// endpointing fragments a sentence, which the interim path below covers by
+		// starting the turn on a stable partial instead of waiting for the final.
+		Endpointing: "150",
+		VadEvents:   true,
 		Keyterm: []string{
 			"fretboard",
 			"fret",
